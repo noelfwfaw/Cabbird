@@ -2,18 +2,17 @@
 
 <img src="./logo.png" alt="Cabbird" width="256" height="256" />
 
-# Cabbird 菜鸡
+# Cabbird 菜鸡（HomeAutomationV2 增强分支）
 
-**稳定、灵活、开放的《蓝色星原: 旅谣》插件平台**
+**基于 [CabbirdAP/Cabbird](https://github.com/CabbirdAP/Cabbird) 的分支仓库：新增独有插件「家园自动化 V2（HomeAutomationV2）」**
 
 <a href="https://discord.gg/tfeh8QQ9Vy"><img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Cabbird Discord" /></a>
 
 <p align="center">
-  <a href="docs/user-guide/README.md">用户文档</a> ·
-  <a href="docs/developer-guide/README.md">开发者文档</a> ·
-  <a href="docs/api-reference/README.md">API 参考</a> ·
-  <a href="docs/user-guide/quickstart.md">快速上手</a> ·
-  <a href="https://github.com/CabbirdAP/Kibo">Kibo 奇波</a>
+  <a href="#-本项目改动与独有插件家园自动化-v2homeautomationv2">改动与新插件</a> ·
+  <a href="#-如何安装与使用-homeautomationv2">安装与使用</a> ·
+  <a href="https://github.com/noelfwfaw/Cabbird/releases">插件下载 (Releases)</a> ·
+  <a href="https://github.com/CabbirdAP/Cabbird">上游原版仓库</a>
 </p>
 
 <p align="center">
@@ -38,6 +37,71 @@
 ## 🧾 开源许可
 
 本项目以 [**GNU Affero General Public License v3.0（AGPL-3.0-only）**](LICENSE) 分发，第三方组件及其各自的许可证见 [`NOTICE`](NOTICE) 与 `third_party/licenses/`。
+
+## ✨ 本项目改动与独有插件：家园自动化 V2（HomeAutomationV2）
+
+### 相对上游仓库的改动
+
+- **保留原版全部功能与插件**：原版 `plugins/HomeAutomation/` 与其余所有上游内建插件、宿主核心均保持未修改，避免冲突。
+- **新增独立插件 `HomeAutomationV2`**：源码位于 [`plugins/HomeAutomationV2/`](plugins/HomeAutomationV2/)，并在 [`cmake/CabbirdBuiltinPlugins.cmake`](cmake/CabbirdBuiltinPlugins.cmake) 中作为独立插件 target 注册，可与原版插件区分安装与热重载。
+- **精简发版策略**：[`.github/workflows/windows.yml`](.github/workflows/windows.yml) 仅构建并发布本项目独有的 `HomeAutomationV2` 插件包（含手动解压包、第三方源安装包及 `pluginmaster.json` 源索引），不再重复打包上游的完整运行包、SDK 与 Tools。
+
+### `HomeAutomationV2` 核心功能
+
+- **多料理同星级智能闭环生产**：在兼容原版家园自动化能力的基础上，新增「生产预览」与一键「开启智能生产」，按已选多道料理的实际配方与星级计算材料缺口，联动耕作小屋排期、按需石磨加工与同星级烹饪下单；料理目标支持 `0`（持续生产）与正整数（达标停产）。
+- **真实生长时长 + 实时加速率智能排期（JIT / LPT）**：读取 `TDHomeSeeds` 真实生长时间并结合田地实时加速比计算单轮耗时；在线模式按稳态占田目标动态补种，LPT 慢种优先，避免一次性堆入过多种子导致单作物长时间占满全部田地。
+- **优先种植持续叠放**：支持配置优先种植种子（如云棉种子），始终保持在第 1 槽位；收获返种后自动继续叠加回首位直至耗尽。
+- **离线备种**：输入离线小时数后，结合可轮种田数与真实单轮耗时计算各作物备种量与预计覆盖时长，一键清理无关种子并按顺序填入耕作小屋队列。
+- **家园商店自动买种**：仅购买当前优先种与未达标料理所需种子；支持设置保留家园币（默认 `10000`）；自动记录当日已售罄或余额不足商品，当天跳过不重复尝试，并支持手动重置今日跳过。
+- **防冲突检测与持久化日志**：自动检测游戏内冲突开关并给出提示；支持配置「被果树占用的田数」（例如单棵 2×2 果树占 4 块田）；所有操作日志同时显示于插件「日志」页（最近 80 条）并写入 `Cabbird\logs\cabbird-runtime.log` / `cabbird-runtime.jsonl`。
+
+## 📦 如何安装与使用 HomeAutomationV2
+
+> [!NOTE]
+> **前置要求**：需先安装原版 [Cabbird](https://github.com/CabbirdAP/Cabbird) 运行包（Plugin ABI v1，建议 v1.4.0 及以上）。本仓库 Releases 仅分发 `HomeAutomationV2` 插件包。
+
+### 方式一：游戏内第三方插件源安装（推荐，支持后续检测更新）
+
+1. 进入游戏按 `Insert` 打开管理界面，切换到 **插件 > 第三方插件**，开启第三方插件源并添加源地址：
+   ```text
+   https://github.com/noelfwfaw/Cabbird/releases/latest/download/pluginmaster.json
+   ```
+2. 切到 **可用** 页刷新目录，安装 **家园自动化 V2**。
+3. 切到 **已安装** 页启用 **家园自动化 V2**；若原版 **家园自动化** 正在运行请先停用，避免两个插件重复操作家园。
+
+### 方式二：手动下载插件包解压安装
+
+1. 前往本仓库 [Releases](https://github.com/noelfwfaw/Cabbird/releases) 下载最新 `HomeAutomationV2-<版本号>.zip`。
+2. 解压到 Cabbird 运行包的 `Cabbird\plugins\` 目录，使最终目录为 `Cabbird\plugins\HomeAutomationV2\`（内部包含 `manifest.json`、`plugin.dll`、`assets\names.json`、`locales\zh-CN.json`、`locales\zh-TW.json`、`profile\compatibility.profile.json`）。
+3. 进入游戏按 `Insert` → **插件 > 已安装** 刷新/重载并启用 **家园自动化 V2**（建议停用原版「家园自动化」）。
+
+### 使用步骤与必看设置
+
+1. **关闭游戏内耕作小屋的两个原生开关**（否则会打乱插件排期顺序；若未关闭，插件顶部会显示提示）：
+   - 关闭 **自动领取收获物中的种子**
+   - 关闭 **优先播种高星种子**
+2. 打开 **家园自动化 V2** 窗口 → **工坊 > 生产预览**：
+   - 填写 **被果树占用的田数**（注意 1 棵 2×2 果树占 4 块田）。
+   - 在 **料理目标** 勾选要生产的料理并设置目标数量（`0` 表示持续生产，`> 0` 表示达到数量后停止排期）。
+   - 按需在 **优先种植** 添加优先消耗的种子。
+   - 如需自动补买种子，勾选顶部 **商店买种**，在 **选项** 设置保留家园币（默认 `10000`），也可随时手动点击 **立即买种** 或 **重置今日跳过**。
+3. **在线挂机**：开启所需联动开关（`小屋排期`、`按需石磨`、`同星烹饪`、`商店买种`），点击 **开启智能生产**。
+4. **离线挂机前**：进入 **离线备种** 子页，设置 **离线时长（小时）**，确认预计覆盖时长后点击 **一键备种**，等待日志提示「离线备种队列已就位」后即可下线。
+5. **查看日志**：界面 **日志** 子页查看最新记录；完整持久化日志位于 `Cabbird\logs\cabbird-runtime.log` 与 `Cabbird\logs\cabbird-runtime.jsonl`。
+
+### 开发者单插件构建
+
+```powershell
+cmake --preset windows-vs2022
+cmake --build --preset windows-relwithdebinfo --target HomeAutomationV2
+```
+
+构建产物位于 `.build\windows-vs2022\package\HomeAutomationV2\`。
+
+---
+
+<details>
+<summary>📖 展开查看原版 Cabbird 项目介绍（功能列表、内建插件、快速上手、文档与鸣谢）</summary>
 
 ## ✨ 功能介绍
 
@@ -169,3 +233,5 @@
 - [nlohmann/json](https://github.com/nlohmann/json) 与 [JSON schema validator](https://github.com/pboettch/json-schema-validator) — JSON 解析与 Profile / Manifest Schema 校验
 - [Noto Sans CJK](https://github.com/notofonts/noto-cjk) — 中英文 UI 字体
 - [miniz](https://github.com/richgel999/miniz) — 插件包 ZIP 解析
+
+</details>
