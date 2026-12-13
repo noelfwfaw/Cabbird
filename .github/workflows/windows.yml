@@ -12,6 +12,7 @@ on:
   pull_request:
     paths-ignore:
       - '**/*.md'
+  workflow_dispatch:
 
 jobs:
   build:
@@ -77,10 +78,10 @@ jobs:
         with:
           path: .build/windows-vs2022/_deps/*-src
           key: ${{ steps.dependency-sources.outputs.cache-primary-key }}
-      - name: Build
+      - name: Build HomeAutomationV2 plugin
         shell: pwsh
         run: |
-          cmake --build .build/windows-vs2022 --config RelWithDebInfo --parallel
+          cmake --build .build/windows-vs2022 --config RelWithDebInfo --parallel --target HomeAutomationV2 cabbird_plugin_tool
           $buildExit = $LASTEXITCODE
           sccache --show-stats
           sccache --stop-server | Out-Null
@@ -91,46 +92,130 @@ jobs:
         with:
           path: .build/sccache
           key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
-      - name: Stage CI runtime and tools
-        if: github.ref_type != 'tag'
+      - name: Validate HomeAutomationV2 metadata
         shell: pwsh
         run: |
-          cmake --install .build/windows-vs2022 --config RelWithDebInfo --prefix .build/ci-artifacts/runtime --component GameRuntime
-          cmake --install .build/windows-vs2022 --config RelWithDebInfo --prefix .build/ci-artifacts/tools --component Tools
-      - name: Upload CI runtime
-        if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@v4
-        with:
-          name: cabbird-runtime-windows-x64
-          path: .build/ci-artifacts/runtime
-          if-no-files-found: error
-      - name: Upload CI tools
-        if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@v4
-        with:
-          name: cabbird-tools-windows-x64
-          path: .build/ci-artifacts/tools
-          if-no-files-found: error
-      - name: Package runtime, SDK, tools and symbols
-        if: github.ref_type == 'tag'
+          pwsh -NoProfile -File tools/check_plugin_i18n.ps1 -Plugin HomeAutomationV2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File tools/check_plugin_profiles.ps1 -Plugin HomeAutomationV2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package HomeAutomationV2 plugin
         shell: pwsh
-        run: ./tools/package_release.ps1 -BuildDirectory .build/windows-vs2022 -Version ($env:GITHUB_REF_NAME).TrimStart('v') -Configuration RelWithDebInfo
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content -Raw -Encoding UTF8 plugins/HomeAutomationV2/manifest.json | ConvertFrom-Json
+          $version = [string]$manifest.version
+          $pluginId = [string]$manifest.id
+
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tagVersion = ($env:GITHUB_REF_NAME).TrimStart('v')
+            if ($tagVersion -cne $version) {
+              throw "Release tag '$($env:GITHUB_REF_NAME)' does not match plugins/HomeAutomationV2/manifest.json version '$version'. Update the tag or manifest.json before releasing."
+            }
+            $releaseTag = $env:GITHUB_REF_NAME
+          } else {
+            $releaseTag = "v$version"
+          }
+
+          $releaseRoot = '.build/release'
+          if (Test-Path -LiteralPath $releaseRoot) {
+            Remove-Item -LiteralPath $releaseRoot -Recurse -Force
+          }
+          $stageParent = Join-Path $releaseRoot 'stage'
+          $stageDir = Join-Path $stageParent 'HomeAutomationV2'
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $builtPackageDir = '.build/windows-vs2022/package/HomeAutomationV2'
+          foreach ($requiredFile in @('manifest.json', 'plugin.dll')) {
+            $src = Join-Path $builtPackageDir $requiredFile
+            if (!(Test-Path -LiteralPath $src -PathType Leaf)) {
+              throw "Missing built plugin file: $src"
+            }
+            Copy-Item -LiteralPath $src -Destination (Join-Path $stageDir $requiredFile) -Force
+          }
+          foreach ($optionalDir in @('locales', 'assets', 'profile')) {
+            $srcDir = Join-Path $builtPackageDir $optionalDir
+            if (Test-Path -LiteralPath $srcDir -PathType Container) {
+              Copy-Item -LiteralPath $srcDir -Destination (Join-Path $stageDir $optionalDir) -Recurse -Force
+            }
+          }
+
+          $tool = Get-ChildItem -Path '.build/windows-vs2022' -Filter 'cabbird-plugin.exe' -Recurse -File | Select-Object -First 1
+          if (-not $tool) {
+            throw 'cabbird-plugin.exe was not found in .build/windows-vs2022'
+          }
+          & $tool.FullName validate $stageDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          . ./tools/release_artifacts.ps1
+
+          $manualZip = Join-Path $releaseRoot "HomeAutomationV2-$version.zip"
+          $repoZip = Join-Path $releaseRoot "$pluginId-$version.zip"
+          New-DeterministicZip -SourceDirectory $stageParent -DestinationPath $manualZip
+          New-DeterministicZip -SourceDirectory $stageDir -DestinationPath $repoZip
+
+          $repoUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)"
+          $downloadUrl = "$repoUrl/releases/download/$releaseTag/$pluginId-$version.zip"
+          $pluginMaster = @(
+            [ordered]@{
+              Name                = '家园自动化 V2'
+              InternalName        = $pluginId
+              Version             = $version
+              Author              = [string]$manifest.author
+              Punchline           = '多料理智能闭环生产、真实生长时长排期、离线备种与家园商店自动买种'
+              Description         = '支持多料理同星级闭环生产、TDHomeSeeds 真实生长时长与实时加速比排期（JIT/LPT）、优先种植槽位持续叠放、离线备种及家园币商店自动买种'
+              Games               = @($manifest.games)
+              ApiMajor            = [int]$manifest.api.major
+              Tags                = @('home', 'automation', 'farming', 'cooking')
+              RepoUrl             = $repoUrl
+              IconUrl             = ''
+              DownloadLinkInstall = $downloadUrl
+              DownloadLinkUpdate  = $downloadUrl
+              AcceptsFeedback     = $true
+            }
+          )
+          $pluginMasterPath = Join-Path $releaseRoot 'pluginmaster.json'
+          ConvertTo-Json -InputObject $pluginMaster -Depth 5 |
+            Set-Content -LiteralPath $pluginMasterPath -Encoding utf8NoBOM
+
+          $checksumFiles = @(
+            "HomeAutomationV2-$version.zip",
+            "$pluginId-$version.zip",
+            'pluginmaster.json'
+          ) | Sort-Object
+          $checksumLines = foreach ($name in $checksumFiles) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $releaseRoot $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $checksumLines | Set-Content -LiteralPath (Join-Path $releaseRoot 'SHA256SUMS.txt') -Encoding ascii
+      - name: Upload CI plugin package
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: home-automation-v2-plugin-windows-x64
+          path: |
+            .build/release/HomeAutomationV2-*.zip
+            .build/release/cabbird.home-automation-v2-*.zip
+            .build/release/pluginmaster.json
+            .build/release/SHA256SUMS.txt
+          if-no-files-found: error
       - name: Upload release archives
         if: github.ref_type == 'tag'
         uses: actions/upload-artifact@v4
         with:
           name: release-archives
           path: |
-            .build/release/Cabbird-*-runtime.zip
-            .build/release/Cabbird-*-sdk.zip
-            .build/release/Cabbird-*-tools.zip
+            .build/release/HomeAutomationV2-*.zip
+            .build/release/cabbird.home-automation-v2-*.zip
+            .build/release/pluginmaster.json
+            .build/release/SHA256SUMS.txt
           if-no-files-found: error
-      - name: Upload debug symbols
+      - name: Upload plugin debug symbols
         if: github.ref_type == 'tag'
         uses: actions/upload-artifact@v4
         with:
-          name: cabbird-symbols-windows-x64
-          path: .build/release/Cabbird-*-symbols.zip
+          name: home-automation-v2-symbols-windows-x64
+          path: .build/windows-vs2022/package/HomeAutomationV2/HomeAutomationV2.pdb
           if-no-files-found: error
   release:
     if: github.ref_type == 'tag'
@@ -146,53 +231,99 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Generate release notes
-        uses: orhun/git-cliff-action@v4
-        with:
-          config: .github/cliff.toml
-          args: -vv --latest --strip header
-        env:
-          OUTPUT: CHANGES.md
-          GITHUB_REPO: ${{ github.repository }}
-      - name: Check release notes
-        shell: pwsh
-        run: |
-          if (!(Test-Path CHANGES.md) -or (Get-Item CHANGES.md).Length -eq 0) {
-            throw 'git-cliff did not generate release notes.'
-          }
-          Get-Content CHANGES.md
       - name: Download release archives
         uses: actions/download-artifact@v4
         with:
           name: release-archives
           path: .build/release
-      - name: Attest published archives
+      - name: Generate release notes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content -Raw -Encoding UTF8 plugins/HomeAutomationV2/manifest.json | ConvertFrom-Json
+          $version = [string]$manifest.version
+          $pluginId = [string]$manifest.id
+          $tag = $env:GITHUB_REF_NAME
+          $repo = $env:GITHUB_REPOSITORY
+          $repoMasterUrl = "$($env:GITHUB_SERVER_URL)/$repo/releases/latest/download/pluginmaster.json"
+
+          $prevTag = $null
+          $tags = @(git tag --list 'v*' --sort=-version:refname | Where-Object { $_ -cne $tag })
+          if ($tags.Count -gt 0) {
+            $prevTag = $tags[0]
+          }
+          $commits = if ($prevTag) {
+            @(git log "$prevTag..HEAD" --pretty=format:'- %s (%h)' --no-merges)
+          } else {
+            @(git log -n 20 --pretty=format:'- %s (%h)' --no-merges)
+          }
+          if ($commits.Count -eq 0) {
+            $commits = @('- Initial release')
+          }
+
+          $notes = @(
+            "# HomeAutomationV2 $tag",
+            '',
+            '> 本 Release 仅分发本分支独有的 **家园自动化 V2（HomeAutomationV2）** 插件包，不含原版 Cabbird 主程序；使用前请先安装原版 [Cabbird](https://github.com/CabbirdAP/Cabbird) 运行包（Plugin ABI v1）。',
+            '',
+            '## 发行文件说明',
+            '',
+            '| 文件 | 用途 |',
+            '| --- | --- |',
+            "| ``HomeAutomationV2-$version.zip`` | 手动安装压缩包（解压后自带 ``HomeAutomationV2/`` 目录，放入 ``Cabbird\plugins\``） |",
+            "| ``$pluginId-$version.zip`` | Cabbird 第三方插件源安装包（根目录直接包含 ``manifest.json`` 与 ``plugin.dll``） |",
+            '| `pluginmaster.json` | 第三方插件源索引文件 |',
+            '| `SHA256SUMS.txt` | SHA-256 校验清单 |',
+            '',
+            '## 如何安装与使用',
+            '',
+            '### 方式一：通过游戏内第三方插件源安装（推荐）',
+            '',
+            '1. 进入游戏按 `Insert` 打开 Cabbird → **插件 > 第三方插件**，开启第三方插件源并添加：',
+            '   ```text',
+            "   $repoMasterUrl",
+            '   ```',
+            '2. 在 **可用** 页刷新后安装 **家园自动化 V2**。',
+            '3. 在 **已安装** 页启用 **家园自动化 V2**，并停用原版 **家园自动化**。',
+            '',
+            '### 方式二：手动下载解压安装',
+            '',
+            "1. 下载 ``HomeAutomationV2-$version.zip`` 并解压到 ``Cabbird\plugins\``，确保目录为 ``Cabbird\plugins\HomeAutomationV2\``。",
+            '2. 游戏内按 `Insert` → **插件 > 已安装** 刷新并启用 **家园自动化 V2**（建议停用原版「家园自动化」）。',
+            '',
+            '### 必看使用说明',
+            '',
+            '1. **关闭游戏内耕作小屋的两个原生开关**（未关闭时插件顶部会提示）：',
+            '   - 关闭 **自动领取收获物中的种子**',
+            '   - 关闭 **优先播种高星种子**',
+            '2. 打开 **家园自动化 V2 → 工坊 > 生产预览**：',
+            '   - 填写 **被果树占用的田数**（1 棵 2×2 果树占 4 块田）。',
+            '   - 在 **料理目标** 勾选料理并设置目标（`0` 为持续生产，`> 0` 为达标停产）。',
+            '   - 按需设置 **优先种植** 种子（第 1 槽位持续叠放）及 **商店买种** 保留家园币。',
+            '3. **在线挂机**：开启 `小屋排期` / `按需石磨` / `同星烹饪` / `商店买种` 后点击 **开启智能生产**。',
+            '4. **离线挂机前**：在 **离线备种** 子页设置离线小时数并点击 **一键备种**。',
+            '5. **日志位置**：插件 **日志** 页可看实时记录，完整日志写入 `Cabbird\logs\cabbird-runtime.log` 与 `cabbird-runtime.jsonl`。',
+            '',
+            '## 更新记录',
+            ''
+          ) + $commits
+
+          ($notes -join "`n") + "`n" | Set-Content -LiteralPath 'RELEASE_NOTES.md' -Encoding utf8NoBOM
+          Get-Content -LiteralPath 'RELEASE_NOTES.md'
+      - name: Attest published plugin archives
         uses: actions/attest-build-provenance@v2
+        continue-on-error: true
         with:
           subject-path: |
-            .build/release/Cabbird-*-runtime.zip
-            .build/release/Cabbird-*-sdk.zip
-            .build/release/Cabbird-*-tools.zip
-      - name: Publish runtime, SDK and tools
+            .build/release/HomeAutomationV2-*.zip
+            .build/release/cabbird.home-automation-v2-*.zip
+      - name: Publish HomeAutomationV2 plugin release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            .build/release/Cabbird-*-runtime.zip
-            .build/release/Cabbird-*-sdk.zip
-            .build/release/Cabbird-*-tools.zip
+            .build/release/HomeAutomationV2-*.zip
+            .build/release/cabbird.home-automation-v2-*.zip
+            .build/release/pluginmaster.json
+            .build/release/SHA256SUMS.txt
           fail_on_unmatched_files: true
-          body_path: CHANGES.md
-      - name: Announce release on Discord
-        uses: actions/github-script@v7
-        continue-on-error: true
-        env:
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          DISCORD_RELEASE_NAME: Cabbird ${{ github.ref_name }}
-          DISCORD_RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}
-        with:
-          script: |
-            if (!process.env.DISCORD_WEBHOOK_URL) {
-              core.info('DISCORD_WEBHOOK_URL is not configured; skipping Discord announcement.');
-              return;
-            }
-            await require('./.github/scripts/announce-discord.cjs')();
+          body_path: RELEASE_NOTES.md
