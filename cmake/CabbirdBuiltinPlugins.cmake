@@ -99,6 +99,13 @@ cabbird_add_plugin(HomeAutomation
     PACKAGE_NAME HomeAutomation)
 target_link_libraries(HomeAutomation PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(HomeAutomation PRIVATE /utf-8)
+cabbird_add_plugin(HomeAutomationV2
+    SOURCES plugins/HomeAutomationV2/plugin.cpp
+    MANIFEST plugins/HomeAutomationV2/manifest.json
+    PACKAGE_NAME HomeAutomationV2)
+target_link_libraries(HomeAutomationV2 PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(HomeAutomationV2 PRIVATE /utf-8)
+
 cabbird_add_plugin(DormOutfit
     SOURCES plugins/DormOutfit/plugin.cpp
     MANIFEST plugins/DormOutfit/manifest.json
