@@ -85,7 +85,7 @@ struct Order {
 enum class Outcome { Sent, Wait, Full, Idle, NoSite };
 struct OrderResult {
     Outcome outcome{};
-    int confirmedKey{}, confirmedUnits{}, refusedKey{}, collected{};
+    int confirmedKey{}, confirmedUnits{}, refusedKey{}, collected{}, sentKey{}, sentUnits{};
 };
 
 inline std::vector<int> Numbers(const std::string& text, char separator) {
@@ -364,6 +364,7 @@ private:
 
 class Producer {
 public:
+    bool HasPending() const noexcept { return pending_.has_value(); }
     void Reset() { pending_.reset(); refused_.clear(); collecting_.clear(); }
     [[nodiscard]] bool Refused() const noexcept { return !refused_.empty(); }
     [[nodiscard]] bool RefusedKey(int key) const { return refused_.contains(key); }
@@ -383,7 +384,7 @@ public:
     // allowed(building id, recipe): whether a building can make a recipe. cook: ReqCook, else ReqNormalProductStart.
     template<class Allowed>
     OrderResult Tick(Runtime& r, const std::vector<Building>& buildings, const std::vector<std::pair<Order, int>>& orders,
-                     Allowed&& allowed, bool cook, bool collect, double confirmWait) {
+                     Allowed&& allowed, bool cook, bool collect, double confirmWait, bool smart = false) {
         OrderResult result;
         if (buildings.empty()) { result.outcome = Outcome::NoSite; return result; }
         auto* module = Products(r, Store(r));
@@ -392,10 +393,9 @@ public:
         if (collect) result.collected = Collect(r, module, buildings, now, confirmWait);
         // A confirmed or refused order returns first: the caller takes it off the targets before the next order.
         if (pending_) {
-            int queued = -1;
-            for (const auto& building : buildings)
-                if (building.guid == pending_->building) queued = static_cast<int>(QueueItems(r, building.data).size());
-            if (Have(r, bag, pending_->item) < pending_->before || queued > pending_->queued) {
+            const bool accepted = mill::OrderAccepted(r, buildings, pending_->building, smart ? pending_->product : 0,
+                                                      pending_->queued, pending_->units);
+            if (accepted || (!smart && Have(r, bag, pending_->item) < pending_->before)) {
                 result.confirmedKey = pending_->key;
                 result.confirmedUnits = pending_->units;
                 pending_.reset();
@@ -412,6 +412,7 @@ public:
                 return result;
             }
         }
+        if (smart && result.collected) { result.outcome = Outcome::Wait; return result; }
         std::vector<int> queued;
         bool room{};
         for (const auto& building : buildings) {
@@ -433,8 +434,11 @@ public:
                 const auto& building = buildings[i];
                 if (queued[i] >= MaxQueue(r, module, building.id) || !allowed(building.id, order.recipe)) continue;
                 const auto before = Have(r, bag, order.items.front());
+                const auto prior = smart ? mill::QueuedUnits(r, building.data, product) : queued[i];
                 Send(r, module, cook, building.guid, order, units);
-                pending_ = Pending{order.key, units, order.items.front(), before, building.guid, queued[i], Clock::now()};
+                pending_ = Pending{order.key, units, order.items.front(), before, building.guid, prior, product, Clock::now()};
+                result.sentKey = order.key;
+                result.sentUnits = units;
                 result.outcome = Outcome::Sent;
                 return result;
             }
@@ -447,7 +451,8 @@ private:
     struct Pending {
         int key{}, units{}, item{}, before{};
         std::uint32_t building{};
-        int queued{};
+        std::int64_t queued{};
+        int product{};
         Clock::time_point sent;
     };
     static void Send(Runtime& r, Object* module, bool cook, std::uint32_t building, const Order& order, int units) {

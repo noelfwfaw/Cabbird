@@ -133,6 +133,27 @@ inline std::vector<Object*> QueueItems(Runtime& r, Object* build) {
         "System.Collections.Generic.List<Lens.Gameplay.UI.Home.HomeBuildProductData>"), 256);
 }
 
+inline std::int64_t QueuedUnits(Runtime& r, Object* build, int product) {
+    std::int64_t units{};
+    for (auto* entry : QueueItems(r, build)) {
+        if (r.Read<std::uint32_t>(entry, "productId", "System.UInt32") != static_cast<std::uint32_t>(product)) continue;
+        units += r.Read<std::uint32_t>(entry, "totalCount", "System.UInt32");
+        units += r.Read<std::uint32_t>(entry, "finishCount", "System.UInt32");
+    }
+    return units;
+}
+
+// Smart orders share ingredients, so another order's bag change cannot confirm this one.
+inline bool OrderAccepted(Runtime& r, const std::vector<Building>& buildings, std::uint32_t guid,
+                          int product, std::int64_t before, int units) {
+    for (const auto& building : buildings) {
+        if (building.guid != guid) continue;
+        if (product > 0) return QueuedUnits(r, building.data, product) >= before + units;
+        return static_cast<std::int64_t>(QueueItems(r, building.data).size()) > before;
+    }
+    return false;
+}
+
 // Only the running order carries times (startTime..finishTime for the current unit, totalFinishTime for
 // the order); the orders behind it are estimated with the current unit's duration.
 inline Queue Progress(Runtime& r, Object* build, double now) {
@@ -250,9 +271,11 @@ public:
         return result;
     }
 
+    bool HasPending() const noexcept { return pending_.has_value(); }
+
     // jobs are handled in order. confirmWait: seconds an order may take before it counts as refused.
     TickResult Tick(Runtime& r, const Layout& layout, const std::vector<Job>& jobs, int reserve, bool collect,
-                    double confirmWait) {
+                    double confirmWait, bool smart = false) {
         TickResult result;
         if (byCrop_.empty()) Recipes(r, layout);
         const auto mills = Mills(r, layout);
@@ -262,11 +285,9 @@ public:
         const auto now = ServerNow(r);
         if (collect) result.collected = Collect(r, module, mills, now);
         if (pending_) {
-            // A smaller stock or a longer queue both mean the server took the order (a harvest may add crops).
-            int queued = -1;
-            for (const auto& mill : mills)
-                if (mill.guid == pending_->guid) queued = static_cast<int>(QueueItems(r, mill.data).size());
-            if (Have(r, bag, pending_->crop) < pending_->before || queued > pending_->queued) {
+            const bool accepted = mill::OrderAccepted(r, mills, pending_->guid, smart ? pending_->product : 0,
+                                                      pending_->queued, pending_->units);
+            if (accepted || (!smart && Have(r, bag, pending_->crop) < pending_->before)) {
                 result.confirmedCrop = pending_->crop;
                 result.confirmedUnits = pending_->units;
                 pending_.reset();
@@ -278,6 +299,10 @@ public:
                 failed_.insert(pending_->crop);
                 pending_.reset();
             }
+        }
+        if (smart && (result.confirmedCrop || result.refusedCrop || result.collected)) {
+            result.outcome = Outcome::Wait;
+            return result;
         }
         const Building* target{};
         for (const auto& mill : mills)
@@ -297,10 +322,11 @@ public:
             units = std::min(units, limit > 0 ? limit : Int(r, Row(r, "TDProducts", product), "get_numberLimit"));
             if (job.units > 0) units = std::min(units, job.units);
             if (units <= 0) continue;
-            const auto queued = static_cast<int>(QueueItems(r, target->data).size());
+            const auto queued = smart ? QueuedUnits(r, target->data, product)
+                                      : static_cast<std::int64_t>(QueueItems(r, target->data).size());
             Cook(r, module, target->guid, static_cast<std::uint32_t>(entry->second.recipe), static_cast<std::uint32_t>(units),
                 static_cast<std::uint32_t>(job.crop), static_cast<std::uint32_t>(entry->second.per));
-            pending_ = Pending{job.crop, units, stock, target->guid, queued, Clock::now()};
+            pending_ = Pending{job.crop, units, stock, target->guid, queued, product, Clock::now()};
             result.outcome = Outcome::Sent;
             result.sentCrop = job.crop;
             result.sentUnits = units;
@@ -316,7 +342,8 @@ private:
     struct Pending {
         int crop{}, units{}, before{};
         std::uint32_t guid{};
-        int queued{};
+        std::int64_t queued{};
+        int product{};
         Clock::time_point sent;
     };
     static int MaxQueue(Runtime& r, Object* module, std::int32_t building) {

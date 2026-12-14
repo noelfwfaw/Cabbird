@@ -719,29 +719,9 @@ private:
         if (settingsSeen_.smartHut || hutController_.Pending())
             StepHutControl(r, data, plan, settingsSeen_.smartHut != 0);
 
-        if (settingsSeen_.smartMill) {
-            std::vector<mill::Job> jobs;
-            std::map<int, std::size_t> jobIndex;
-            for (const auto& d : plan.demands) {
-                if (d.rawItem <= 0 || d.millJobs <= 0) continue;
-                const int units = static_cast<int>(std::min<production::Count>(d.millJobs, kMaximumUnits));
-                if (const auto it = jobIndex.find(d.rawItem); it != jobIndex.end()) {
-                    jobs[it->second].units = static_cast<int>(
-                        std::min<production::Count>(kMaximumUnits, production::Count(jobs[it->second].units) + units));
-                } else {
-                    jobIndex[d.rawItem] = jobs.size();
-                    jobs.push_back({d.rawItem, units});
-                }
-            }
-            const auto res = smartMillState_.Tick(r, productionLayout_.mill, jobs, 0, true, settingsSeen_.confirmWait);
-            if (res.confirmedCrop > 0) {
-                local_.smartMilled += static_cast<std::uint64_t>(std::max(0, res.confirmedUnits));
-                Note(F("smart.log.milled", "Smart mill ordered {0} × {1}",
-                       {mill::ItemName(r, res.confirmedCrop), std::to_string(res.confirmedUnits)}));
-            }
-        }
-
-        if (settingsSeen_.smartCook && !cooking_) {
+        // Send one production order per snapshot, then refresh after confirmation.
+        if (cooking_ && cook_.HasPending()) return;
+        if (!smartMillState_.HasPending() && (smartCookProducer_.HasPending() || (settingsSeen_.smartCook && !cooking_))) {
             smartCookRecipes_ = CookRecipes(r, layout_, smartCookSites_, 0);
             std::vector<std::pair<Order, int>> orders;
             for (int q = kQualities; q >= 1; --q) {
@@ -775,15 +755,65 @@ private:
             const auto res = smartCookProducer_.Tick(
                 r, CookBuildings(r, layout_), orders,
                 [&](int building, int recipe) { return smartCookSites_[recipe].contains(building); },
-                true, true, settingsSeen_.confirmWait);
-            if (res.confirmedKey > 0) {
-                const int rid = res.confirmedKey / 10;
-                const int q = res.confirmedKey % 10;
+                true, true, settingsSeen_.confirmWait, true);
+            const int key = res.sentKey ? res.sentKey : (res.confirmedKey ? res.confirmedKey : res.refusedKey);
+            if (key > 0) {
+                const int rid = key / 10;
+                const int q = key % 10;
                 std::string rname = std::to_string(rid);
                 for (const auto& e : smartCookRecipes_) if (e.id == rid) { rname = Label(e.id, e.name); break; }
-                local_.smartCooked += static_cast<std::uint64_t>(std::max(0, res.confirmedUnits));
-                Note(F("smart.log.cooked", "Smart cook ordered {0} ({1}★) × {2}",
-                       {rname, std::to_string(q), std::to_string(res.confirmedUnits)}));
+                if (res.sentKey) {
+                    std::string stock;
+                    for (const auto& recipe : data.recipes) {
+                        if (recipe.id != rid) continue;
+                        for (const auto& grade : recipe.grades) {
+                            if (grade.quality != q) continue;
+                            for (const auto& item : grade.ingredients) {
+                                if (!stock.empty()) stock += ", ";
+                                stock += item.name + " " + std::to_string(item.stock);
+                            }
+                        }
+                    }
+                    Note(F("smart.log.cook_sent", "Smart cook sent {0} ({1}★) × {2}, stock {3}",
+                           {rname, std::to_string(q), std::to_string(res.sentUnits), stock}));
+                } else if (res.confirmedKey) {
+                    local_.smartCooked += static_cast<std::uint64_t>(res.confirmedUnits);
+                    Note(F("smart.log.cooked", "Smart cook confirmed {0} ({1}★) × {2}",
+                           {rname, std::to_string(q), std::to_string(res.confirmedUnits)}));
+                } else {
+                    Note(F("smart.log.cook_timeout", "Cook confirmation timed out, skipping {0} ({1}★) until restart",
+                           {rname, std::to_string(q)}));
+                }
+            }
+            if (smartCookProducer_.HasPending() || res.outcome == Outcome::Wait) return;
+        }
+
+        if (settingsSeen_.smartMill || smartMillState_.HasPending()) {
+            std::vector<mill::Job> jobs;
+            std::map<int, std::size_t> jobIndex;
+            for (const auto& d : plan.demands) {
+                if (d.rawItem <= 0 || d.millJobs <= 0) continue;
+                const int units = static_cast<int>(std::min<production::Count>(d.millJobs, kMaximumUnits));
+                if (const auto it = jobIndex.find(d.rawItem); it != jobIndex.end()) {
+                    jobs[it->second].units = static_cast<int>(
+                        std::min<production::Count>(kMaximumUnits, production::Count(jobs[it->second].units) + units));
+                } else {
+                    jobIndex[d.rawItem] = jobs.size();
+                    jobs.push_back({d.rawItem, units});
+                }
+            }
+            const auto res = smartMillState_.Tick(r, productionLayout_.mill, jobs, 0, true, settingsSeen_.confirmWait, true);
+            if (res.sentCrop > 0) {
+                Note(F("smart.log.mill_sent", "Smart mill sent {0} × {1}, stock {2}",
+                       {mill::ItemName(r, res.sentCrop), std::to_string(res.sentUnits),
+                        std::to_string(mill::Have(r, mill::Bag(r), res.sentCrop))}));
+            } else if (res.refusedCrop > 0) {
+                Note(F("smart.log.mill_timeout", "Mill confirmation timed out, skipping {0} until restart",
+                       {mill::ItemName(r, res.refusedCrop)}));
+            } else if (res.confirmedCrop > 0) {
+                local_.smartMilled += static_cast<std::uint64_t>(std::max(0, res.confirmedUnits));
+                Note(F("smart.log.milled", "Smart mill confirmed {0} × {1}",
+                       {mill::ItemName(r, res.confirmedCrop), std::to_string(res.confirmedUnits)}));
             }
         }
     }

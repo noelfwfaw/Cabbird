@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -124,7 +125,7 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
     };
 
     std::map<int, Count> availDirect, availQueue, origDirect, origQueue;
-    std::map<int, Count> rawStock, rawLeft, usedCrop, committedSeed;
+    std::map<int, Count> usedCrop, committedSeed;
     std::map<std::pair<int, int>, MaterialDemand> demandMap;
     std::map<int, Count> weight;
 
@@ -132,15 +133,15 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
         for (const auto& grade : recipe.grades) {
             for (const auto& item : grade.ingredients) {
                 const int key = itemKey(grade.quality, item);
-                if (!availDirect.contains(key)) {
+                if (!origDirect.contains(key)) {
                     availDirect[key] = item.stock;
                     origDirect[key] = item.stock;
                     availQueue[key] = item.queued;
                     origQueue[key] = item.queued;
                 }
                 if (item.seed > 0 && data.seeds.contains(item.seed)) {
-                    rawStock[item.seed] = std::max<Count>(rawStock[item.seed], item.raw);
-                    rawLeft[item.seed] = rawStock[item.seed];
+                    // Milling and cooking draw from the same bag item, including its quality.
+                    if (item.rawItem > 0) availDirect.try_emplace(item.rawItem, item.raw);
                     if (!committedSeed.contains(item.seed))
                         committedSeed[item.seed] = plan.sow.contains(item.seed) ? plan.sow.at(item.seed) : 0;
                 }
@@ -163,9 +164,8 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
     const auto availCrop = [&](int seedId, Count extraSeeds) -> Count {
         const auto it = data.seeds.find(seedId);
         if (it == data.seeds.end()) return 0;
-        const Count raw = rawStock.contains(seedId) ? rawStock.at(seedId) : 0;
         const Count used = usedCrop.contains(seedId) ? usedCrop.at(seedId) : 0;
-        const Count gross = raw + (Count(it->second.planted) + extraSeeds) * kEstimatedYield;
+        const Count gross = (Count(it->second.planted) + extraSeeds) * kEstimatedYield;
         return std::max<Count>(0, gross - used);
     };
 
@@ -186,7 +186,7 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
         if (grade.ingredients.empty()) return 0;
         struct GroupReq {
             Count per{};
-            int seed{};
+            int seed{}, rawItem{};
             int input{1}, output{1};
         };
         std::map<int, GroupReq> req;
@@ -197,31 +197,53 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
             r.per += item.per;
             if (item.seed > 0 && data.seeds.contains(item.seed)) {
                 r.seed = item.seed;
+                r.rawItem = item.rawItem;
                 r.input = std::max(1, item.input);
                 r.output = std::max(1, item.output);
             }
         }
         Count res = std::numeric_limits<Count>::max();
-        std::map<int, Count> cropNeededPerPortion;
+        std::map<int, Count> crops;
+        bool shared = false;
         for (const auto& [key, r] : req) {
             Count sup = availDirect[key] + availQueue[key];
             if (r.seed > 0) {
                 const auto& seed = data.seeds.at(r.seed);
                 const Count committed = committedSeed.contains(r.seed) ? committedSeed.at(r.seed) : 0;
                 const Count extra = rotation > 0 ? std::max<Count>(0, seed.stock() - committed) : 0;
-                sup += availCrop(r.seed, extra) / r.input * r.output;
+                const Count bag = availDirect[r.rawItem > 0 ? r.rawItem : key];
+                const Count supply = bag + availCrop(r.seed, extra);
+                if (!crops.emplace(r.seed, supply).second) shared = true;
+                sup = (r.rawItem > 0 ? sup : availQueue[key]) + supply / r.input * r.output;
             }
             res = std::min(res, sup / r.per);
         }
-        return res == std::numeric_limits<Count>::max() ? 0 : res;
+        if (!shared) return res;
+        // A single dish may require both a raw crop and its milled product.
+        Count low = 0;
+        while (low < res) {
+            const Count n = low + (res - low + 1) / 2;
+            auto left = crops;
+            bool fits = true;
+            for (const auto& [key, r] : req) {
+                if (!r.seed) continue;
+                const Count ready = availQueue[key] + (r.rawItem > 0 ? availDirect[key] : 0);
+                const Count need = std::max<Count>(0, n * r.per - ready);
+                left[r.seed] -= (need + r.output - 1) / r.output * r.input;
+                if (left[r.seed] < 0) { fits = false; break; }
+            }
+            if (fits) low = n;
+            else res = n - 1;
+        }
+        return low;
     };
 
     const auto commitGrade = [&](int quality, const Grade& grade, Count cookPortions, Count futurePortions) {
         if (cookPortions <= 0 && futurePortions <= 0) return;
+        for (const auto& item : grade.ingredients)
+            availDirect[itemKey(quality, item)] -= cookPortions * item.per;
         for (const auto& item : grade.ingredients) {
             const int key = itemKey(quality, item);
-            const Count cookNeed = cookPortions * item.per;
-            availDirect[key] -= cookNeed;
             Count futNeed = futurePortions * item.per;
             if (futNeed > 0) {
                 const Count takeDirect = std::min(availDirect[key], futNeed);
@@ -234,15 +256,12 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
                     const int out = std::max(1, item.output);
                     const int in = std::max(1, item.input);
                     const Count jobs = (futNeed + out - 1) / out;
-                    const Count cropsNeed = jobs * in;
-                    usedCrop[item.seed] += cropsNeed;
-                    if (item.raw > 0) {
-                        const Count millNow = std::min(rawLeft[item.seed] / in, jobs);
-                        if (millNow > 0) {
-                            plan.grind[item.seed] += millNow;
-                            demandMap[{quality, key}].millJobs += millNow;
-                            rawLeft[item.seed] -= millNow * in;
-                        }
+                    const Count millNow = item.rawItem > 0 ? std::min(availDirect[item.rawItem] / in, jobs) : 0;
+                    usedCrop[item.seed] += (jobs - millNow) * in;
+                    if (millNow > 0) {
+                        plan.grind[item.seed] += millNow;
+                        demandMap[{quality, key}].millJobs += millNow;
+                        availDirect[item.rawItem] -= millNow * in;
                     }
                 }
             }
@@ -260,8 +279,7 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
                 const auto& seed = data.seeds.at(item.seed);
                 const int assigned = plan.sow.contains(item.seed) ? plan.sow.at(item.seed) : 0;
                 if (assigned >= seed.stock()) continue;
-                const Count gross = (rawStock.contains(item.seed) ? rawStock.at(item.seed) : 0) +
-                                    (Count(seed.planted) + assigned) * kEstimatedYield;
+                const Count gross = (Count(seed.planted) + assigned) * kEstimatedYield;
                 const Count used = usedCrop.contains(item.seed) ? usedCrop.at(item.seed) : 0;
                 const Count deficit = used - gross;
                 if (deficit > maxDeficit) {
@@ -404,8 +422,7 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
                     const auto& seed = data.seeds.at(item.seed);
                     const int assigned = plan.sow.contains(item.seed) ? plan.sow.at(item.seed) : 0;
                     if (assigned >= seed.stock()) continue;
-                    const Count gross = (rawStock.contains(item.seed) ? rawStock.at(item.seed) : 0) +
-                                        (Count(seed.planted) + assigned) * kEstimatedYield;
+                    const Count gross = (Count(seed.planted) + assigned) * kEstimatedYield;
                     const Count used = usedCrop.contains(item.seed) ? usedCrop.at(item.seed) : 0;
                     const Count deficit = used - gross;
                     if (deficit > maxDeficit) {
@@ -432,8 +449,9 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
                     const int assigned = plan.sow.contains(item.seed) ? plan.sow.at(item.seed) : 0;
                     if (assigned >= seed.stock()) continue;
                     const int key = itemKey(grade.quality, item);
+                    const Count raw = item.rawItem > 0 ? availDirect[item.rawItem] : 0;
                     const Count sup = availDirect[key] + availQueue[key] +
-                                      availCrop(item.seed, assigned) / std::max(1, item.input) * std::max(1, item.output);
+                                      (raw + availCrop(item.seed, assigned)) / std::max(1, item.input) * std::max(1, item.output);
                     const double w = static_cast<double>(std::max<Count>(1, weight[key]));
                     const double ratio = static_cast<double>(sup) / w;
                     if (ratio < lowestRatio) {
@@ -473,7 +491,7 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
                 if (remPlots <= 0 || plan.targetOrder.size() >= 11) break;
                 if (!data.seeds.contains(seedId) || plan.targetPlots.contains(seedId)) continue;
                 const auto& s = data.seeds.at(seedId);
-                if (s.stock() <= 0) continue;
+                if (s.planted <= 0 && s.stock() <= 0) continue;
                 const int wantPlots = static_cast<int>(std::min<Count>(remPlots, Count(s.planted) + s.stock()));
                 const int sowAmt = static_cast<int>(std::min<Count>(plan.rotation, s.stock()));
                 if (wantPlots > 0) {
@@ -872,15 +890,9 @@ struct HutOp {
 inline HutOp NextHutStep(const Snapshot& data, const Plan& plan, const std::vector<int>& prioritySeeds,
                            bool topUpExisting = false) {
     if (!data.hutKnown) return {};
-    if (plan.order.empty()) {
-        if (plan.hasSchedule) {
-            for (const auto& stack : data.hutStacks) {
-                if (stack.count > 0)
-                    return {HutOpKind::Withdraw, stack.item, stack.rawItemId, stack.count, stack.guid, stack.name, 0};
-            }
-        }
-        return {};
-    }
+    constexpr int kHutHysteresis = 2;
+    constexpr int kIdleRank = 1000;
+
     std::vector<int> plannedQueue;
     std::map<int, int> rank;
     for (std::size_t i = 0; i < plan.order.size() && plannedQueue.size() < 11; ++i) {
@@ -889,32 +901,73 @@ inline HutOp NextHutStep(const Snapshot& data, const Plan& plan, const std::vect
         rank[id] = static_cast<int>(plannedQueue.size());
         plannedQueue.push_back(id);
     }
-    if (plannedQueue.empty()) return {};
 
+    std::set<int> hysteresisSeeds;
+    if (plan.hasSchedule && !topUpExisting) {
+        for (const auto& [seedId, tp] : plan.targetPlots) {
+            if (tp > 0 && data.seeds.contains(seedId)) hysteresisSeeds.insert(seedId);
+        }
+        const std::size_t recipeCount = std::min(data.recipes.size(), plan.recipes.size());
+        for (std::size_t i = 0; i < recipeCount; ++i) {
+            const auto& rp = plan.recipes[i];
+            if (rp.target > 0 && rp.shortage <= 0) continue;
+            for (const auto& grade : data.recipes[i].grades) {
+                for (const auto& item : grade.ingredients) {
+                    if (item.seed > 0 && data.seeds.contains(item.seed)) hysteresisSeeds.insert(item.seed);
+                }
+            }
+        }
+    }
+
+    if (plannedQueue.empty() && !plan.hasSchedule) return {};
+
+    const auto isPriority = [&](int id) {
+        return std::find(prioritySeeds.begin(), prioritySeeds.end(), id) != prioritySeeds.end();
+    };
     const auto allowed = [&](int id) -> int {
-        const bool isPriority = std::find(prioritySeeds.begin(), prioritySeeds.end(), id) != prioritySeeds.end();
-        const int target = plan.sow.at(id);
-        if (isPriority) return std::max(target, data.seeds.at(id).hut);
-        if (plan.hasSchedule && !topUpExisting) return target + 2;
-        return target;
+        const int target = plan.sow.contains(id) ? plan.sow.at(id) : 0;
+        if (rank.contains(id) && isPriority(id)) {
+            return std::max(target, data.seeds.contains(id) ? data.seeds.at(id).hut : 0);
+        }
+        if (plan.hasSchedule && !topUpExisting && (rank.contains(id) || hysteresisSeeds.contains(id))) {
+            return target + kHutHysteresis;
+        }
+        return rank.contains(id) ? target : 0;
     };
 
     // 1. Withdraw unplanned or over-limit stacks.
     for (const auto& stack : data.hutStacks) {
         if (stack.count <= 0) continue;
-        if (!rank.contains(stack.item) || data.seeds.at(stack.item).hut > allowed(stack.item))
+        const bool keepable = rank.contains(stack.item) || hysteresisSeeds.contains(stack.item);
+        const int hutQty = data.seeds.contains(stack.item) ? data.seeds.at(stack.item).hut : stack.count;
+        if (!keepable || hutQty > allowed(stack.item))
             return {HutOpKind::Withdraw, stack.item, stack.rawItemId, stack.count, stack.guid, stack.name, 0};
     }
 
-    // 2. Swap out-of-order stacks into planned priority order.
+    if (plannedQueue.empty()) {
+        if (!data.hutStacks.empty()) {
+            const auto& front = data.hutStacks.front();
+            return {HutOpKind::Wait, front.item, front.rawItemId, front.count, 0, front.name, 0};
+        }
+        return {};
+    }
+
+    // 2. Swap out-of-order stacks into planned priority order (active sow > 0 ahead of idle hysteresis stacks).
+    const auto stackRank = [&](int id) -> int {
+        return rank.contains(id) ? rank.at(id) : kIdleRank;
+    };
     for (std::size_t i = 0; i < data.hutStacks.size(); ++i) {
-        if (!rank.contains(data.hutStacks[i].item)) continue;
-        const int rankI = rank.at(data.hutStacks[i].item);
+        if (data.hutStacks[i].count <= 0) continue;
+        const int idI = data.hutStacks[i].item;
+        if (!rank.contains(idI) && !hysteresisSeeds.contains(idI)) continue;
+        const int rankI = stackRank(idI);
         int bestRank = rankI;
         std::size_t bestJ = i;
         for (std::size_t j = i + 1; j < data.hutStacks.size(); ++j) {
-            if (!rank.contains(data.hutStacks[j].item)) continue;
-            const int rankJ = rank.at(data.hutStacks[j].item);
+            if (data.hutStacks[j].count <= 0) continue;
+            const int idJ = data.hutStacks[j].item;
+            if (!rank.contains(idJ) && !hysteresisSeeds.contains(idJ)) continue;
+            const int rankJ = stackRank(idJ);
             if (rankJ < bestRank) {
                 bestRank = rankJ;
                 bestJ = j;
@@ -930,12 +983,12 @@ inline HutOp NextHutStep(const Snapshot& data, const Plan& plan, const std::vect
     // 3. Deposit missing (or under-target when topping up or continuous priority) planned stacks in priority order.
     for (int seedId : plannedQueue) {
         const auto& seed = data.seeds.at(seedId);
-        const bool isPriority = std::find(prioritySeeds.begin(), prioritySeeds.end(), seedId) != prioritySeeds.end();
-        const int target = (!topUpExisting && isPriority)
+        const bool pri = isPriority(seedId);
+        const int target = (!topUpExisting && pri)
                                ? kHutStackCap
                                : std::min(plan.sow.at(seedId), kHutStackCap);
         if (seed.hut > 0) {
-            if ((!topUpExisting && !isPriority) || seed.hut >= target) continue;
+            if ((!topUpExisting && !pri) || seed.hut >= target) continue;
             const int amount = static_cast<int>(std::min<Count>(target - seed.hut, seed.bag));
             if (amount > 0) {
                 std::uint64_t targetGuid = 0;
