@@ -952,8 +952,10 @@ inline HutOp NextHutStep(const Snapshot& data, const Plan& plan, const std::vect
         return {};
     }
 
-    // 2. Swap out-of-order stacks into planned priority order (active sow > 0 ahead of idle hysteresis stacks).
+    // The hut consumes stacks while a swap is in flight. Online, only move explicit priorities.
+    // New deposits still follow the crop plan, and offline staging keeps its fixed order.
     const auto stackRank = [&](int id) -> int {
+        if (!topUpExisting && !isPriority(id)) return kIdleRank;
         return rank.contains(id) ? rank.at(id) : kIdleRank;
     };
     for (std::size_t i = 0; i < data.hutStacks.size(); ++i) {

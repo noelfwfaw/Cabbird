@@ -90,7 +90,7 @@ inline void ReadHut(Runtime& r, Object* building, const SeedIds& ids, Snapshot& 
         const auto rawId = r.Read<std::uint32_t>(entry, "itemId", "System.UInt32");
         const auto rawNum = r.Read<std::uint32_t>(entry, "itemNum", "System.UInt32");
         const auto guid = r.Read<std::uint64_t>(entry, "guid", "System.UInt64");
-        if (!rawId && !rawNum) continue;
+        if (!rawNum) continue;
         Require(rawNum <= INT32_MAX, "Hut seed count out of range");
         const int count = static_cast<int>(rawNum);
         const int item = ItemId(data, ids, rawId);
@@ -152,11 +152,68 @@ inline void OperateHutSeed(Runtime& r, const Layout& layout, const HutOp& op) {
         {&opVal, &itemId, &itemNum, &guid, nullptr});
 }
 
-inline std::vector<std::pair<int, std::uint64_t>> HutOrderSignature(const Snapshot& data) {
-    std::vector<std::pair<int, std::uint64_t>> out;
-    out.reserve(data.hutStacks.size());
-    for (const auto& s : data.hutStacks) out.emplace_back(s.item, s.guid);
-    return out;
+inline bool IsMissingSeedTip(std::string_view text) {
+    // Literal CN game message used for matching, not plugin UI text.
+    return text == "\u65e0\u5339\u914d\u79cd\u5b50";
+}
+
+inline bool CloseMissingSeedTip(Runtime& r) {
+    constexpr auto ui = "Azur.Gameplay.UI.UIManager";
+    auto* name = r.String("pageNetCommonTip");
+    if (!r.Value<bool>(r.Invoke(r.Method(ui, "IsPageShowed", "System.Boolean", {"System.String"}, true), nullptr, {name})))
+        return false;
+    auto* page = r.Invoke(r.Method(ui, "GetPage", "Azur.Gameplay.UI.Page", {"System.String"}, true), nullptr, {name});
+    if (r.TypeName(page) != "Lens.Gameplay.UI.PageNetCommonTip" ||
+        !r.Value<bool>(mill::Call(r, page, "get_isOnTop", "System.Boolean"))) return false;
+    auto* root = mill::Call(r, page, "get_gameObject", "UnityEngine.GameObject");
+    bool inactive = false;
+    for (auto type : {"TMPro.TMP_Text", "UnityEngine.UI.Text"}) {
+        auto* labels = mill::Call(r, root, "GetComponentsInChildren", "UnityEngine.Component[]",
+                                  {"System.Type", "System.Boolean"}, {r.SystemType(type), &inactive});
+        for (auto* label : r.Items(labels, 64)) {
+            if (!label || !r.Value<bool>(mill::Call(r, label, "get_isActiveAndEnabled", "System.Boolean"))) continue;
+            if (!IsMissingSeedTip(mill::Text(r, mill::Call(r, label, "get_text", "System.String")))) continue;
+            bool immediate = false;
+            r.Invoke(r.Method(ui, "Close", "System.Void",
+                              {"System.String", "Azur.Gameplay.UI.UIOptions", "System.Action", "System.Boolean"}, true),
+                     nullptr, {name, nullptr, nullptr, &immediate});
+            return true;
+        }
+    }
+    return false;
+}
+
+inline const HutStack* HutStackByGuid(const Snapshot& data, std::uint64_t guid) {
+    for (const auto& stack : data.hutStacks)
+        if (stack.guid == guid && stack.count > 0) return &stack;
+    return nullptr;
+}
+
+inline bool HutOpCurrent(const Snapshot& data, const HutOp& op) {
+    if (!data.hutKnown || !data.seeds.contains(op.seed)) return false;
+    const auto* stack = HutStackByGuid(data, op.guid);
+    if (op.kind == HutOpKind::Swap) {
+        const auto* target = HutStackByGuid(data, op.guid2);
+        return stack && target && stack->item != op.seed && target->item == op.seed;
+    }
+    if (op.count <= 0) return false;
+    if (op.kind == HutOpKind::Deposit && !op.guid)
+        return !data.seeds.at(op.seed).hut && data.hutStacks.size() < 11 && data.seeds.at(op.seed).bag >= op.count;
+    if (!stack || stack->item != op.seed || stack->rawItemId != op.rawItemId) return false;
+    if (op.kind == HutOpKind::Withdraw) return stack->count == op.count;
+    return op.kind == HutOpKind::Deposit && data.seeds.at(op.seed).bag >= op.count &&
+           op.count <= kHutStackCap - stack->count;
+}
+
+inline bool HutSwapApplied(const Snapshot& data, int front, int promoted) {
+    // Servers may move the GUID or retain it in the slot. Both seeds must still be present.
+    bool promotedSeen = false;
+    for (const auto& stack : data.hutStacks) {
+        if (stack.count <= 0) continue;
+        if (stack.item == front) return promotedSeen;
+        if (stack.item == promoted) promotedSeen = true;
+    }
+    return false;
 }
 
 class HutController {
@@ -172,20 +229,23 @@ public:
     HutOp PendingOp() const { return pending_ ? pending_->op : HutOp{}; }
     bool InCooldown() const noexcept { return Clock::now() < cooldownUntil_; }
     void Reset() noexcept { pending_.reset(); cooldownUntil_ = {}; }
+    void Reject() noexcept {
+        pending_.reset();
+        cooldownUntil_ = Clock::now() + std::chrono::seconds(10);
+    }
 
     void Send(Runtime& r, const Layout& layout, const Snapshot& data, const HutOp& op) {
         Require(!pending_, "Planting hut operation already pending");
-        Require(data.hutKnown, "Planting hut state unavailable");
+        Require(HutOpCurrent(data, op), "Planting hut stack changed; refresh before retrying");
         int beforeHut{}, beforeBag{};
         if (op.kind != HutOpKind::Swap) {
-            Require(data.seeds.contains(op.seed), "Planting hut seed state unavailable");
             const auto& seed = data.seeds.at(op.seed);
             beforeHut = seed.hut;
             beforeBag = seed.bag;
         }
-        auto beforeOrder = HutOrderSignature(data);
+        const int front = op.kind == HutOpKind::Swap ? HutStackByGuid(data, op.guid)->item : 0;
         OperateHutSeed(r, layout, op);
-        pending_ = PendingOpState{op, beforeHut, beforeBag, std::move(beforeOrder), Clock::now()};
+        pending_ = PendingOpState{op, beforeHut, beforeBag, front, Clock::now()};
     }
 
     ConfirmResult CheckConfirm(const Snapshot& data, float confirmWait) {
@@ -194,17 +254,11 @@ public:
         bool confirmed = false;
         if (data.hutKnown) {
             if (p.op.kind == HutOpKind::Swap) {
-                confirmed = HutOrderSignature(data) != p.beforeOrder;
+                confirmed = HutSwapApplied(data, p.front, p.op.seed);
             } else if (data.seeds.contains(p.op.seed)) {
                 const auto& seed = data.seeds.at(p.op.seed);
                 if (p.op.kind == HutOpKind::Withdraw) {
-                    bool guidPresent = false;
-                    if (p.op.guid != 0) {
-                        for (const auto& s : data.hutStacks) {
-                            if (s.guid == p.op.guid && s.count > 0) { guidPresent = true; break; }
-                        }
-                    }
-                    confirmed = (p.op.guid != 0 && !guidPresent) || seed.hut < p.beforeHut || seed.bag > p.beforeBag;
+                    confirmed = !HutStackByGuid(data, p.op.guid) && seed.bag > p.beforeBag;
                 } else if (p.op.kind == HutOpKind::Deposit) {
                     confirmed = seed.hut > p.beforeHut || seed.bag < p.beforeBag;
                 }
@@ -217,8 +271,7 @@ public:
         }
         if (std::chrono::duration<double>(Clock::now() - p.sent).count() >= confirmWait) {
             HutOp timedOut = p.op;
-            pending_.reset();
-            cooldownUntil_ = Clock::now() + std::chrono::seconds(10);
+            Reject();
             return {ConfirmState::TimedOut, std::move(timedOut)};
         }
         return {ConfirmState::Waiting, p.op};
@@ -229,7 +282,7 @@ private:
         HutOp op;
         int beforeHut{};
         int beforeBag{};
-        std::vector<std::pair<int, std::uint64_t>> beforeOrder;
+        int front{};
         Clock::time_point sent{};
     };
     std::optional<PendingOpState> pending_;

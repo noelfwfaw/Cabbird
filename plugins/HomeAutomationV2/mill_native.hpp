@@ -143,7 +143,29 @@ inline std::int64_t QueuedUnits(Runtime& r, Object* build, int product) {
     return units;
 }
 
+inline std::int64_t TotalQueuedUnits(Runtime& r, Object* build) {
+    std::int64_t units{};
+    for (auto* entry : QueueItems(r, build)) {
+        units += r.Read<std::uint32_t>(entry, "totalCount", "System.UInt32");
+        units += r.Read<std::uint32_t>(entry, "finishCount", "System.UInt32");
+    }
+    return units;
+}
+
 // Smart orders share ingredients, so another order's bag change cannot confirm this one.
+// Multi-quality ReqCook orders may store a base productId in HomeBuildProductData, so check total queued units and slot count too.
+inline bool OrderAccepted(Runtime& r, const std::vector<Building>& buildings, std::uint32_t guid,
+                          int product, std::int64_t beforeProduct, std::int64_t beforeTotal,
+                          std::int64_t beforeCount, int units) {
+    for (const auto& building : buildings) {
+        if (building.guid != guid) continue;
+        if (product > 0 && QueuedUnits(r, building.data, product) >= beforeProduct + units) return true;
+        if (TotalQueuedUnits(r, building.data) >= beforeTotal + units) return true;
+        return static_cast<std::int64_t>(QueueItems(r, building.data).size()) > beforeCount;
+    }
+    return false;
+}
+
 inline bool OrderAccepted(Runtime& r, const std::vector<Building>& buildings, std::uint32_t guid,
                           int product, std::int64_t before, int units) {
     for (const auto& building : buildings) {
@@ -152,6 +174,10 @@ inline bool OrderAccepted(Runtime& r, const std::vector<Building>& buildings, st
         return static_cast<std::int64_t>(QueueItems(r, building.data).size()) > before;
     }
     return false;
+}
+
+inline bool OrderConfirmed(bool queueAccepted, int beforeBag, int afterBag, int per, bool smart) {
+    return queueAccepted || (smart ? (afterBag <= beforeBag - std::max(1, per)) : (afterBag < beforeBag));
 }
 
 // Only the running order carries times (startTime..finishTime for the current unit, totalFinishTime for
@@ -180,7 +206,7 @@ inline Queue Progress(Runtime& r, Object* build, double now) {
 
 class State {
 public:
-    void Reset() { failed_.clear(); pending_.reset(); byCrop_.clear(); }
+    void Reset() { failed_.clear(); smartCooldown_.clear(); pending_.reset(); byCrop_.clear(); }
     // Crops whose order the mill refused in this run.
     [[nodiscard]] bool Refused() const noexcept { return !failed_.empty(); }
 
@@ -283,11 +309,12 @@ public:
         auto* module = Products(r, Store(r));
         auto* bag = Bag(r);
         const auto now = ServerNow(r);
-        if (collect) result.collected = Collect(r, module, mills, now);
+        if (collect && !(smart && pending_)) result.collected = Collect(r, module, mills, now);
         if (pending_) {
-            const bool accepted = mill::OrderAccepted(r, mills, pending_->guid, smart ? pending_->product : 0,
-                                                      pending_->queued, pending_->units);
-            if (accepted || (!smart && Have(r, bag, pending_->crop) < pending_->before)) {
+            const bool accepted = mill::OrderAccepted(
+                r, mills, pending_->guid, smart ? pending_->product : 0,
+                pending_->queued, pending_->totalUnits, pending_->queueCount, pending_->units);
+            if (mill::OrderConfirmed(accepted, pending_->before, Have(r, bag, pending_->crop), pending_->per, smart)) {
                 result.confirmedCrop = pending_->crop;
                 result.confirmedUnits = pending_->units;
                 pending_.reset();
@@ -296,7 +323,8 @@ public:
                 return result;
             } else {
                 result.refusedCrop = pending_->crop;
-                failed_.insert(pending_->crop);
+                if (smart) smartCooldown_[pending_->crop] = Clock::now() + std::chrono::seconds(60);
+                else failed_.insert(pending_->crop);
                 pending_.reset();
             }
         }
@@ -312,9 +340,11 @@ public:
             result.sleepSeconds = NextFinish(r, mills, now);
             return result;
         }
+        const auto steadyNow = Clock::now();
         for (const auto& job : jobs) {
             const auto entry = byCrop_.find(job.crop);
             if (entry == byCrop_.end() || entry->second.locked || failed_.contains(job.crop) || job.units == 0) continue;
+            if (smart && smartCooldown_.contains(job.crop) && steadyNow < smartCooldown_.at(job.crop)) continue;
             const auto stock = Have(r, bag, job.crop);
             int units = entry->second.per > 0 ? (stock - std::max(0, reserve)) / entry->second.per : 0;
             std::int32_t product = entry->second.product;
@@ -322,11 +352,13 @@ public:
             units = std::min(units, limit > 0 ? limit : Int(r, Row(r, "TDProducts", product), "get_numberLimit"));
             if (job.units > 0) units = std::min(units, job.units);
             if (units <= 0) continue;
-            const auto queued = smart ? QueuedUnits(r, target->data, product)
-                                      : static_cast<std::int64_t>(QueueItems(r, target->data).size());
+            const auto queueCount = static_cast<std::int64_t>(QueueItems(r, target->data).size());
+            const auto totalUnits = TotalQueuedUnits(r, target->data);
+            const auto queued = smart ? QueuedUnits(r, target->data, product) : queueCount;
             Cook(r, module, target->guid, static_cast<std::uint32_t>(entry->second.recipe), static_cast<std::uint32_t>(units),
                 static_cast<std::uint32_t>(job.crop), static_cast<std::uint32_t>(entry->second.per));
-            pending_ = Pending{job.crop, units, stock, target->guid, queued, product, Clock::now()};
+            pending_ = Pending{job.crop, units, stock, entry->second.per, target->guid, queued, totalUnits, queueCount,
+                               product, Clock::now()};
             result.outcome = Outcome::Sent;
             result.sentCrop = job.crop;
             result.sentUnits = units;
@@ -340,9 +372,9 @@ public:
 private:
     struct Entry { int recipe{}, per{}, product{}; bool locked{}; };
     struct Pending {
-        int crop{}, units{}, before{};
+        int crop{}, units{}, before{}, per{};
         std::uint32_t guid{};
-        std::int64_t queued{};
+        std::int64_t queued{}, totalUnits{}, queueCount{};
         int product{};
         Clock::time_point sent;
     };
@@ -394,6 +426,7 @@ private:
     }
     std::map<int, Entry> byCrop_;
     std::set<int> failed_;
+    std::map<int, Clock::time_point> smartCooldown_;
     std::optional<Pending> pending_;
 };
 } // namespace cabbird::plugins::mill
