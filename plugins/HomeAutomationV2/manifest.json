@@ -5,7 +5,7 @@
   "description": "Preview seed stocks and cooking plans. Water and harvest crops, replant seeds, collect ranch drops and home rewards, run the stone mill, hatch eggs, cook and craft goods.",
   "author": "Cabbird / Sakuya",
   "license": "AGPL-3.0-only",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
