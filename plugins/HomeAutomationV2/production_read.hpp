@@ -157,14 +157,21 @@ inline bool IsMissingSeedTip(std::string_view text) {
     return text == "\u65e0\u5339\u914d\u79cd\u5b50";
 }
 
-inline bool CloseMissingSeedTip(Runtime& r) {
+inline bool IsSelectMaterialMismatchTip(std::string_view text) {
+    // Literal CN game message used for matching, not plugin UI text.
+    return text == "\u5bb6\u56ed\u81ea\u9009\u751f\u4ea7\u6750\u6599\u4e0e\u914d\u7f6e\u6570\u91cf\u4e0d\u5339\u914d";
+}
+
+enum class DismissedTip { None, MissingSeed, SelectMaterialMismatch };
+
+inline DismissedTip CloseNetCommonTip(Runtime& r) {
     constexpr auto ui = "Azur.Gameplay.UI.UIManager";
     auto* name = r.String("pageNetCommonTip");
     if (!r.Value<bool>(r.Invoke(r.Method(ui, "IsPageShowed", "System.Boolean", {"System.String"}, true), nullptr, {name})))
-        return false;
+        return DismissedTip::None;
     auto* page = r.Invoke(r.Method(ui, "GetPage", "Azur.Gameplay.UI.Page", {"System.String"}, true), nullptr, {name});
     if (r.TypeName(page) != "Lens.Gameplay.UI.PageNetCommonTip" ||
-        !r.Value<bool>(mill::Call(r, page, "get_isOnTop", "System.Boolean"))) return false;
+        !r.Value<bool>(mill::Call(r, page, "get_isOnTop", "System.Boolean"))) return DismissedTip::None;
     auto* root = mill::Call(r, page, "get_gameObject", "UnityEngine.GameObject");
     bool inactive = false;
     for (auto type : {"TMPro.TMP_Text", "UnityEngine.UI.Text"}) {
@@ -172,15 +179,22 @@ inline bool CloseMissingSeedTip(Runtime& r) {
                                   {"System.Type", "System.Boolean"}, {r.SystemType(type), &inactive});
         for (auto* label : r.Items(labels, 64)) {
             if (!label || !r.Value<bool>(mill::Call(r, label, "get_isActiveAndEnabled", "System.Boolean"))) continue;
-            if (!IsMissingSeedTip(mill::Text(r, mill::Call(r, label, "get_text", "System.String")))) continue;
+            const auto text = mill::Text(r, mill::Call(r, label, "get_text", "System.String"));
+            const DismissedTip match = IsMissingSeedTip(text) ? DismissedTip::MissingSeed
+                : (IsSelectMaterialMismatchTip(text) ? DismissedTip::SelectMaterialMismatch : DismissedTip::None);
+            if (match == DismissedTip::None) continue;
             bool immediate = false;
             r.Invoke(r.Method(ui, "Close", "System.Void",
                               {"System.String", "Azur.Gameplay.UI.UIOptions", "System.Action", "System.Boolean"}, true),
                      nullptr, {name, nullptr, nullptr, &immediate});
-            return true;
+            return match;
         }
     }
-    return false;
+    return DismissedTip::None;
+}
+
+inline bool CloseMissingSeedTip(Runtime& r) {
+    return CloseNetCommonTip(r) == DismissedTip::MissingSeed;
 }
 
 inline const HutStack* HutStackByGuid(const Snapshot& data, std::uint64_t guid) {
@@ -415,6 +429,34 @@ inline int SeedGrowSeconds(Runtime& r, Object* cfg) {
     return total + pre;
 }
 
+inline int SeedMinYield(Runtime& r, Object* cfg) {
+    if (!cfg) return kEstimatedYield;
+    try {
+        const int cropId = mill::Int(r, cfg, "get_cropID");
+        auto* dropIds = mill::Call(r, cfg, "get_homeDropId",
+            "System.Collections.Generic.List<System.Int32>");
+        int matchedMin = 0;
+        int fallbackMin = 0;
+        for (const int dropId : r.Ints(dropIds, 32)) {
+            auto* drop = mill::Row(r, "TDHomeDrop", dropId);
+            if (!drop) continue;
+            if (mill::Int(r, drop, "get_isSurprise") != 0) continue;
+            const int minVal = mill::Int(r, drop, "get_minValue");
+            if (minVal <= 0) continue;
+            fallbackMin = fallbackMin > 0 ? std::min(fallbackMin, minVal) : minVal;
+            if (cropId > 0) {
+                const auto items = r.Ints(mill::Call(r, drop, "get_itemId",
+                    "System.Collections.Generic.List<System.Int32>"), 32);
+                if (std::find(items.begin(), items.end(), cropId) != items.end())
+                    matchedMin = matchedMin > 0 ? std::min(matchedMin, minVal) : minVal;
+            }
+        }
+        if (matchedMin > 0) return matchedMin;
+        if (fallbackMin > 0) return fallbackMin;
+    } catch (...) {}
+    return kEstimatedYield;
+}
+
 inline Snapshot Read(Runtime& r, const Layout& layout, const workshop::Layout& cooking,
                      const std::vector<int>& selectedRecipes) {
     Require(!r.Value<bool>(home::Static(r, "Azur.Gameplay.Flows.GameFlow", "get_inLoading", "System.Boolean"))
@@ -438,8 +480,9 @@ inline Snapshot Read(Runtime& r, const Layout& layout, const workshop::Layout& c
         if (idVal <= 0) continue;
         const auto config = static_cast<std::uint32_t>(idVal);
         const int baseGrowSec = SeedGrowSeconds(r, cfg);
+        const int minYield = SeedMinYield(r, cfg);
         ids.emplace(config, item);
-        data.seeds.emplace(item, Seed{mill::ItemName(r, item), mill::Have(r, bag, item), 0, 0, baseGrowSec});
+        data.seeds.emplace(item, Seed{mill::ItemName(r, item), mill::Have(r, bag, item), 0, 0, baseGrowSec, minYield});
     }
     Object* hut{};
     for (auto* build : builds) {

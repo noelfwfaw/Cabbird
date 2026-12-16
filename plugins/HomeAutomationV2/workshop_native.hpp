@@ -79,6 +79,7 @@ struct Good {
     int yield{1}, owned{}, demand{}, sell{};
     std::int64_t queued{};
     int craftable{-1};  // full-BOM craftable sets in smart mode, -1 otherwise
+    int rarity{0};      // item rarity / quality tier (higher = rarer)
     int Shortfall() const {
         return static_cast<int>(std::max<std::int64_t>(0, demand - owned - queued));
     }
@@ -96,6 +97,15 @@ struct GoodsChain {
 struct Site {
     std::uint32_t guid{};
     int queued{}, max{}, left{}, done{};
+    std::string name;
+};
+struct ActiveOutput {
+    int kind{};     // 0 = cook, 1 = goods
+    int quality{};  // 1..5 for cook, 0 if unknown / goods
+    std::string name;
+    std::string site;
+    int left{};
+    int done{};
 };
 // One cooking or goods order. key: the job it belongs to; items/per: materials and amount per unit.
 struct Order {
@@ -395,7 +405,8 @@ inline std::vector<Good> FilterGoods(const std::vector<Good>& goods, const std::
 
 // Plan from one snapshot. Trace intermediates down to leaf materials, reserve board materials at the leaf
 // level even when blocked by another missing material, and emit bottom-up ready orders.
-inline std::vector<std::pair<Order, int>> PlanGoods(const std::vector<Good>& goods, const GoodsChain& chain, int batch) {
+inline std::vector<std::pair<Order, int>> PlanGoods(const std::vector<Good>& goods, const GoodsChain& chain, int batch,
+                                                   const std::map<int, int>* freeBenchCap = nullptr) {
     batch = std::max(1, batch);
     const detail::BomGraph graph(chain);
     auto [stock, queued] = detail::BomGraph::InitialStock(goods, chain);
@@ -433,6 +444,7 @@ inline std::vector<std::pair<Order, int>> PlanGoods(const std::vector<Good>& goo
     std::sort(choices.begin(), choices.end(), [](const Choice& a, const Choice& b) {
         if ((a.required > 0) != (b.required > 0)) return a.required > 0;
         if ((a.good->price > 0) != (b.good->price > 0)) return a.good->price > 0;
+        if (a.good->rarity != b.good->rarity) return a.good->rarity > b.good->rarity;
         if (std::abs(a.value - b.value) > 1e-9) return a.value > b.value;
         return a.good->id < b.good->id;
     });
@@ -448,78 +460,148 @@ inline std::vector<std::pair<Order, int>> PlanGoods(const std::vector<Good>& goo
         orderIndex[order.recipe] = result.size();
         result.emplace_back(std::move(order), std::min(batch, count));
     };
+    const auto emitFullChain = [&](const Good& good, int craftable) {
+        if (craftable <= 0) return;
+        const int emitSets = std::min(craftable, batch);
+        auto emitStock = stock;
+        auto emitQueued = queued;
+        std::map<int, std::int64_t> plannedCrafts;
+        std::map<int, int> recipeDepth;
+        if (graph.TryReserveGood(good, emitSets, emitStock, emitQueued, plannedCrafts, recipeDepth)) {
+            int readyGood = emitSets;
+            Order goodOrder{good.id, good.id, good.id, {}, {}};
+            for (const auto& m : good.materials) {
+                const int have = stock.contains(m.item) ? stock.at(m.item) : 0;
+                readyGood = std::min(readyGood, m.per > 0 ? have / m.per : 0);
+                goodOrder.items.push_back(m.item);
+                goodOrder.per.push_back(m.per);
+            }
+            if (readyGood > 0) emitOrder(std::move(goodOrder), readyGood);
 
-    for (const auto& [good, required, value] : choices) {
+            struct StepOrder {
+                const CraftRecipe* rec;
+                int ready;
+                int depth;
+                double progress;
+            };
+            std::vector<StepOrder> steps;
+            for (const auto& [recId, crafts] : plannedCrafts) {
+                if (crafts <= 0) continue;
+                const auto rit = graph.byId.find(recId);
+                if (rit == graph.byId.end()) continue;
+                const auto* rec = rit->second;
+                int ready = static_cast<int>(std::min<std::int64_t>(crafts, batch));
+                for (const auto& [mi, mp] : rec->materials) {
+                    const int have = stock.contains(mi) ? stock.at(mi) : 0;
+                    ready = std::min(ready, mp > 0 ? have / mp : 0);
+                }
+                if (ready <= 0) continue;
+                const double haveOut = static_cast<double>(
+                    (stock.contains(rec->out) ? stock.at(rec->out) : 0) +
+                    (queued.contains(rec->out) ? queued.at(rec->out) : 0));
+                const double needOut = haveOut + static_cast<double>(crafts) * rec->yield;
+                const double progress = haveOut / std::max(1.0, needOut);
+                steps.push_back({rec, ready, recipeDepth[recId], progress});
+            }
+            std::sort(steps.begin(), steps.end(), [](const StepOrder& a, const StepOrder& b) {
+                if (a.depth != b.depth) return a.depth > b.depth;
+                if (std::abs(a.progress - b.progress) > 1e-9) return a.progress < b.progress;
+                return a.rec->id < b.rec->id;
+            });
+            for (const auto& step : steps) {
+                Order intOrder{step.rec->id, step.rec->id, step.rec->id, {}, {}};
+                for (const auto& [mi, mp] : step.rec->materials) {
+                    intOrder.items.push_back(mi);
+                    intOrder.per.push_back(mp);
+                }
+                emitOrder(std::move(intOrder), step.ready);
+            }
+        }
+        std::map<int, std::int64_t> dummyCrafts;
+        std::map<int, int> dummyDepth;
+        graph.TryReserveGood(good, craftable, stock, queued, dummyCrafts, dummyDepth);
+    };
+
+    std::vector<Choice> priorityChoices, nonRisingChoices;
+    for (const auto& c : choices) {
+        if (c.required > 0 || c.good->price > 0) priorityChoices.push_back(c);
+        else nonRisingChoices.push_back(c);
+    }
+
+    // Phase 1: Order-board & rising-price goods strictly reserve materials first.
+    for (const auto& [good, required, value] : priorityChoices) {
         (void)value;
         const int craftable = graph.MaxCraftableSets(*good, stock, queued, required);
-        if (craftable > 0) {
-            const int emitSets = std::min(craftable, batch);
-            auto emitStock = stock;
-            auto emitQueued = queued;
-            std::map<int, std::int64_t> plannedCrafts;
-            std::map<int, int> recipeDepth;
-            if (graph.TryReserveGood(*good, emitSets, emitStock, emitQueued, plannedCrafts, recipeDepth)) {
-                int readyGood = emitSets;
-                Order goodOrder{good->id, good->id, good->id, {}, {}};
-                for (const auto& m : good->materials) {
-                    const int have = stock.contains(m.item) ? stock.at(m.item) : 0;
-                    readyGood = std::min(readyGood, m.per > 0 ? have / m.per : 0);
-                    goodOrder.items.push_back(m.item);
-                    goodOrder.per.push_back(m.per);
-                }
-                if (readyGood > 0) emitOrder(std::move(goodOrder), readyGood);
-
-                struct StepOrder {
-                    const CraftRecipe* rec;
-                    int ready;
-                    int depth;
-                    double progress;
-                };
-                std::vector<StepOrder> steps;
-                for (const auto& [recId, crafts] : plannedCrafts) {
-                    if (crafts <= 0) continue;
-                    const auto rit = graph.byId.find(recId);
-                    if (rit == graph.byId.end()) continue;
-                    const auto* rec = rit->second;
-                    int ready = static_cast<int>(std::min<std::int64_t>(crafts, batch));
-                    for (const auto& [mi, mp] : rec->materials) {
-                        const int have = stock.contains(mi) ? stock.at(mi) : 0;
-                        ready = std::min(ready, mp > 0 ? have / mp : 0);
-                    }
-                    if (ready <= 0) continue;
-                    const double haveOut = static_cast<double>(
-                        (stock.contains(rec->out) ? stock.at(rec->out) : 0) +
-                        (queued.contains(rec->out) ? queued.at(rec->out) : 0));
-                    const double needOut = haveOut + static_cast<double>(crafts) * rec->yield;
-                    const double progress = haveOut / std::max(1.0, needOut);
-                    steps.push_back({rec, ready, recipeDepth[recId], progress});
-                }
-                std::sort(steps.begin(), steps.end(), [](const StepOrder& a, const StepOrder& b) {
-                    if (a.depth != b.depth) return a.depth > b.depth;
-                    if (std::abs(a.progress - b.progress) > 1e-9) return a.progress < b.progress;
-                    return a.rec->id < b.rec->id;
-                });
-                for (const auto& step : steps) {
-                    Order intOrder{step.rec->id, step.rec->id, step.rec->id, {}, {}};
-                    for (const auto& [mi, mp] : step.rec->materials) {
-                        intOrder.items.push_back(mi);
-                        intOrder.per.push_back(mp);
-                    }
-                    emitOrder(std::move(intOrder), step.ready);
-                }
-            }
-            std::map<int, std::int64_t> dummyCrafts;
-            std::map<int, int> dummyDepth;
-            graph.TryReserveGood(*good, craftable, stock, queued, dummyCrafts, dummyDepth);
-        }
+        emitFullChain(*good, craftable);
         if (required > craftable)
             graph.ReserveBlockedGood(*good, required - craftable, stock, queued);
+    }
+
+    // Phase 2: Non-rising goods only use leftover materials not claimed by priority goods.
+    if (freeBenchCap == nullptr) {
+        for (const auto& [good, required, value] : nonRisingChoices) {
+            (void)required;
+            (void)value;
+            emitFullChain(*good, graph.MaxCraftableSets(*good, stock, queued, 0));
+        }
+        return result;
+    }
+
+    std::map<int, int> remCap;
+    for (const auto& [good, required, value] : nonRisingChoices) {
+        (void)required;
+        (void)value;
+        const auto it = freeBenchCap->find(good->id);
+        remCap[good->id] = it != freeBenchCap->end() ? std::max(0, it->second) : 0;
+    }
+
+    // Pass 2a: Direct bag-ready non-rising goods fill free bench slots first without hoarding.
+    for (const auto& [good, required, value] : nonRisingChoices) {
+        (void)required;
+        (void)value;
+        int& cap = remCap[good->id];
+        if (cap <= 0) continue;
+        int readyNow = cap;
+        for (const auto& m : good->materials)
+            readyNow = std::min(readyNow, m.per > 0 ? (stock.contains(m.item) ? stock.at(m.item) : 0) / m.per : 0);
+        if (readyNow <= 0) continue;
+        Order goodOrder{good->id, good->id, good->id, {}, {}};
+        for (const auto& m : good->materials) {
+            stock[m.item] -= readyNow * m.per;
+            goodOrder.items.push_back(m.item);
+            goodOrder.per.push_back(m.per);
+        }
+        emitOrder(std::move(goodOrder), readyNow);
+        cap -= readyNow;
+    }
+
+    // Pass 2b: Multi-level BOM prep for non-rising goods with remaining free bench capacity (bounded to cap).
+    for (const auto& [good, required, value] : nonRisingChoices) {
+        (void)required;
+        (void)value;
+        int& cap = remCap[good->id];
+        if (cap <= 0) continue;
+        const int craftable = graph.MaxCraftableSets(*good, stock, queued, cap);
+        if (craftable > 0) {
+            emitFullChain(*good, craftable);
+            cap -= craftable;
+        }
+    }
+
+    // Pass 2c: Surplus intermediate prep for non-rising goods whose benches are currently full.
+    for (const auto& [good, required, value] : nonRisingChoices) {
+        (void)required;
+        (void)value;
+        const auto it = freeBenchCap->find(good->id);
+        if (it != freeBenchCap->end() && it->second > 0) continue;
+        const int craftable = graph.MaxCraftableSets(*good, stock, queued, 0);
+        emitFullChain(*good, craftable);
     }
     return result;
 }
 
 inline std::vector<std::pair<Order, int>> PlanGoods(const std::vector<Good>& goods, int batch) {
-    return PlanGoods(goods, GoodsChain{}, batch);
+    return PlanGoods(goods, GoodsChain{}, batch, nullptr);
 }
 
 // Water-filling load balancer: given eligible buildings with free slots and their current
@@ -674,15 +756,24 @@ inline std::vector<Building> Buildings(Runtime& r, std::initializer_list<std::in
 inline int MaxQueue(Runtime& r, Object* module, std::int32_t building) {
     return r.Value<std::int32_t>(Call(r, module, "GetMaxproduceQueueNum", "System.Int32", {"System.Int32"}, {&building}));
 }
-inline std::string BuildingGroupName(Runtime& r, int buildingId) {
+inline std::string BuildingName(Runtime& r, const Building& building) {
     try {
-        const int group = Int(r, Row(r, "TDHomeBuildingProduction", buildingId), "get_groupId");
-        auto* groupRow = Row(r, "TDHomeBuildingGroup", group);
-        auto* name = groupRow ? Call(r, groupRow, "get_name", "Lens.Gameplay.Modules.BigWorld.Config.LangString") : nullptr;
-        return name ? Text(r, Call(r, name, "get_value", "System.String")) : std::string{};
-    } catch (...) {
-        return {};
-    }
+        if (building.data) {
+            if (auto* cfg = Call(r, building.data, "GetBuildConfig", "Azur.Gameplay.Table.TDHomeBuilding")) {
+                if (auto* name = Call(r, cfg, "get_name", "Lens.Gameplay.Modules.BigWorld.Config.LangString")) {
+                    const auto text = Text(r, Call(r, name, "get_value", "System.String"));
+                    if (!text.empty()) return text;
+                }
+            }
+            if (auto* groupCfg = Call(r, building.data, "GetGroupConfig", "Azur.Gameplay.Table.TDHomeBuildingGroup")) {
+                if (auto* name = Call(r, groupCfg, "get_name", "Lens.Gameplay.Modules.BigWorld.Config.LangString")) {
+                    const auto text = Text(r, Call(r, name, "get_value", "System.String"));
+                    if (!text.empty()) return text;
+                }
+            }
+        }
+    } catch (...) {}
+    return {};
 }
 inline Object* UIntArray(Runtime& r, const std::vector<int>& values) {
     auto* array = r.Array(r.Class("System.UInt32"), values.size());
@@ -921,6 +1012,14 @@ class Producer {
 public:
     bool HasPending() const noexcept { return pending_.has_value(); }
     void Reset() { pending_.reset(); refused_.clear(); smartCooldown_.clear(); collecting_.clear(); }
+    int RejectPending() {
+        if (!pending_) return 0;
+        const int key = pending_->key;
+        refused_.insert(key);
+        smartCooldown_.erase(key);
+        pending_.reset();
+        return key;
+    }
     [[nodiscard]] bool Refused() const noexcept { return !refused_.empty(); }
     [[nodiscard]] bool RefusedKey(int key) const { return refused_.contains(key); }
 
@@ -930,7 +1029,8 @@ public:
         const auto now = ServerNow(r);
         for (const auto& building : buildings) {
             const auto queue = mill::Progress(r, building.data, now);
-            result.push_back({building.guid, queue.count, MaxQueue(r, module, building.id), queue.left, queue.done});
+            result.push_back({building.guid, queue.count, MaxQueue(r, module, building.id), queue.left, queue.done,
+                              BuildingName(r, building)});
         }
         return result;
     }
@@ -1052,7 +1152,7 @@ public:
             materials.reserve(order.items.size());
             for (std::size_t k{}; k < order.items.size(); ++k)
                 materials.push_back({order.items[k], k < order.per.size() ? order.per[k] : 1, Have(r, bag, order.items[k])});
-            const auto siteName = smart ? BuildingGroupName(r, building.id) : std::string{};
+            const auto siteName = smart ? BuildingName(r, building) : std::string{};
             Send(r, module, cook, building.guid, order, units);
             pending_ = Pending{order.key, units, order.items.front(), before, building.guid, prior, totalUnits,
                                static_cast<std::int64_t>(queued[bestIdx]), product, siteName, std::move(materials), Clock::now()};
@@ -1212,12 +1312,25 @@ inline std::vector<Good> Goods(Runtime& r, const Layout& layout, std::map<int, s
             sites[id].insert(building.id);
             if (!seen.insert(id).second) continue;
             const auto reward = Entries(r, id, "get_rewardId");
-            if (reward.empty() || Int(r, Row(r, "TDCommonItem", reward.front().first), "get_type") != layout.goodsItemType) continue;
+            auto* itemRow = reward.empty() ? nullptr : Row(r, "TDCommonItem", reward.front().first);
+            if (!itemRow || Int(r, itemRow, "get_type") != layout.goodsItemType) continue;
             const auto* name = home_names::Shared().Find(home_names::Item, reward.front().first);
             Good good{id, reward.front().first, r.Read<std::int32_t>(config, "PriceChangePercent", "System.Int32"),
                       r.Read<bool>(config, "IsLock", "System.Boolean"),
                       name ? *name : Text(r, r.Read<Object*>(config, "ItemName", "System.String")), {}};
             good.yield = reward.front().second;
+            int rarity = 0;
+            try {
+                if (const auto* getRarity = r.TryMethod(r.Api().v1.il2cpp_object_get_class(itemRow), "get_rarity", "System.Int32"))
+                    rarity = r.Value<std::int32_t>(r.Invoke(getRarity, itemRow));
+            } catch (...) {}
+            if (rarity <= 0) {
+                try {
+                    if (auto* qualityField = r.TryField(r.Api().v1.il2cpp_object_get_class(config), "Quality", "System.Int32"))
+                        rarity = r.Read<std::int32_t>(config, qualityField);
+                } catch (...) {}
+            }
+            good.rarity = std::max(0, rarity);
             std::map<int, int> inputs;
             for (const auto& [item, count] : Entries(r, id, "get_material")) {
                 native::Require(item > 0 && count > 0 && count <= INT32_MAX - inputs[item], "Invalid goods material");
@@ -1263,12 +1376,97 @@ inline std::vector<Building> ProductionBuildings(Runtime& r, const Layout& layou
     return result;
 }
 
+// Detect TDProducts recipes that require player-selected optional/variable materials (e.g. mixed ore smelting),
+// which cannot be ordered via ReqNormalProductStart with an empty select-material array.
+inline bool HasSelectMaterial(Runtime& r, int productId) {
+    auto* row = Row(r, "TDProducts", productId);
+    if (!row) return false;
+    const auto& api = r.Api();
+    auto* cls = api.v1.il2cpp_object_get_class(row);
+    void* iter = nullptr;
+    while (const auto* method = api.v1.il2cpp_class_get_methods(cls, &iter)) {
+        if (api.il2cpp_method_get_class(method) != cls) continue;
+        std::uint32_t impl{};
+        if (api.v1.il2cpp_method_get_flags(method, &impl) & 0x10U) continue;
+        if (api.v1.il2cpp_method_get_param_count(method) != 0) continue;
+        const char* rawName = api.v1.il2cpp_method_get_name(method);
+        if (!rawName) continue;
+        std::string_view mname(rawName);
+        if (!mname.starts_with("get_") || mname.ends_with("VStr")) continue;
+        std::string lower(mname);
+        for (char& c : lower) {
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        }
+        if (lower.find("select") == std::string::npos &&
+            lower.find("choose") == std::string::npos &&
+            lower.find("option") == std::string::npos &&
+            lower.find("custom") == std::string::npos)
+            continue;
+        try {
+            const auto retName = r.TypeName(api.v1.il2cpp_method_get_return_type(method));
+            Object* val = r.Invoke(method, row);
+            if (retName == "System.String") {
+                if (!Text(r, val).empty()) return true;
+            } else if (retName == "System.Int32") {
+                if (val && r.Value<std::int32_t>(val) > 0) return true;
+            } else if (retName == "System.Boolean") {
+                if (val && r.Value<bool>(val)) return true;
+            } else if (retName.starts_with("System.Collections.") || retName.ends_with("[]")) {
+                if (val && !r.Items(val, 64).empty()) return true;
+            }
+        } catch (...) {}
+    }
+    return false;
+}
+
+inline std::string DescribeProductGetters(Runtime& r, int productId) {
+    auto* row = Row(r, "TDProducts", productId);
+    if (!row) return "row=null";
+    const auto& api = r.Api();
+    auto* cls = api.v1.il2cpp_object_get_class(row);
+    void* iter = nullptr;
+    std::string summary;
+    while (const auto* method = api.v1.il2cpp_class_get_methods(cls, &iter)) {
+        if (api.il2cpp_method_get_class(method) != cls) continue;
+        std::uint32_t impl{};
+        if (api.v1.il2cpp_method_get_flags(method, &impl) & 0x10U) continue;
+        if (api.v1.il2cpp_method_get_param_count(method) != 0) continue;
+        const char* rawName = api.v1.il2cpp_method_get_name(method);
+        if (!rawName) continue;
+        std::string_view mname(rawName);
+        if (!mname.starts_with("get_") || mname.ends_with("VStr")) continue;
+        std::string entry;
+        try {
+            const auto retName = r.TypeName(api.v1.il2cpp_method_get_return_type(method));
+            Object* val = r.Invoke(method, row);
+            if (retName == "System.String") {
+                const auto s = Text(r, val);
+                if (!s.empty()) entry = std::string(mname.substr(4)) + "=\"" + s + "\"";
+            } else if (retName == "System.Int32") {
+                const int n = val ? r.Value<std::int32_t>(val) : 0;
+                if (n != 0) entry = std::string(mname.substr(4)) + "=" + std::to_string(n);
+            } else if (retName == "System.Boolean") {
+                if (val && r.Value<bool>(val)) entry = std::string(mname.substr(4)) + "=true";
+            } else if (retName.starts_with("System.Collections.") || retName.ends_with("[]")) {
+                const auto items = val ? r.Items(val, 64) : std::vector<Object*>{};
+                if (!items.empty()) entry = std::string(mname.substr(4)) + "[" + std::to_string(items.size()) + "]";
+            }
+        } catch (...) {}
+        if (!entry.empty()) {
+            if (!summary.empty()) summary += ", ";
+            summary += entry;
+        }
+    }
+    return summary.empty() ? "none" : summary;
+}
+
 // Discover unlocked intermediate craft recipes across placed production buildings reachable from unlocked goods.
 // Returns the subset of placed buildings (dedicated sites + workbenches/studios) used by goods or their chain.
 inline std::vector<Building> ReadGoodsChain(Runtime& r, const Layout& layout, const std::vector<Good>& goods,
                                             const std::map<int, std::set<int>>& goodsSites,
                                             GoodsChain& chain, std::map<int, std::set<int>>& craftSites,
-                                            std::map<int, BuildingMeta>* buildingMeta = nullptr) {
+                                            std::map<int, BuildingMeta>* buildingMeta = nullptr,
+                                            const std::set<int>* excludedRecipes = nullptr) {
     chain = {};
     craftSites = goodsSites;
     if (buildingMeta) buildingMeta->clear();
@@ -1312,6 +1510,8 @@ inline std::vector<Building> ReadGoodsChain(Runtime& r, const Layout& layout, co
             if (out <= 0 || yield <= 0) continue;
             if (commonRewardType > 0 && rewardType != commonRewardType) continue;
             if (!Row(r, "TDCommonItem", out)) continue;
+            if (excludedRecipes && excludedRecipes->contains(id)) continue;
+            if (HasSelectMaterial(r, id)) continue;
             std::map<int, int> inputs;
             bool matsOk = true;
             for (const auto& [item, count] : Entries(r, id, "get_material")) {
@@ -1391,6 +1591,66 @@ inline std::vector<Building> ChainBuildings(Runtime& r, const Layout& layout,
     return result;
 }
 
+inline std::map<int, int> ComputeFreeBenchCapacity(Runtime& r, const std::vector<Building>& buildings,
+                                                   const std::vector<Good>& goods,
+                                                   const std::map<int, std::set<int>>& craftSites,
+                                                   const std::map<int, BuildingMeta>& meta) {
+    std::map<int, int> result;
+    if (buildings.empty() || goods.empty()) return result;
+    auto* module = Products(r, Store(r));
+    std::vector<int> queued, maxQueue;
+    queued.reserve(buildings.size());
+    maxQueue.reserve(buildings.size());
+    for (const auto& b : buildings) {
+        queued.push_back(static_cast<int>(QueueItems(r, b.data).size()));
+        maxQueue.push_back(MaxQueue(r, module, b.id));
+    }
+    for (const auto& g : goods) {
+        if (g.locked) continue;
+        const auto sit = craftSites.find(g.id);
+        if (sit == craftSites.end() || sit->second.empty()) {
+            result[g.id] = 0;
+            continue;
+        }
+        std::vector<std::pair<std::size_t, BuildingMeta>> allowedList;
+        int minTier = INT32_MAX;
+        for (std::size_t i = 0; i < buildings.size(); ++i) {
+            if (!sit->second.contains(buildings[i].id)) continue;
+            const auto mit = meta.find(buildings[i].id);
+            const BuildingMeta m = mit != meta.end() ? mit->second : BuildingMeta{0, 1};
+            minTier = std::min(minTier, m.tier);
+            allowedList.emplace_back(i, m);
+        }
+        if (allowedList.empty()) {
+            result[g.id] = 0;
+            continue;
+        }
+        int minCap = INT32_MAX;
+        for (const auto& [idx, m] : allowedList) {
+            (void)idx;
+            if (m.tier == minTier) minCap = std::min(minCap, m.capability);
+        }
+        int freeSlots = 0;
+        for (const auto& [idx, m] : allowedList) {
+            const bool isPrimary = (m.tier == minTier && m.capability == minCap);
+            const bool isHigher = (m.tier == minTier && m.capability > minCap) || (minTier == 1 && m.tier == 2);
+            if (isPrimary) {
+                freeSlots += std::max(0, maxQueue[idx] - queued[idx]);
+            } else if (isHigher) {
+                const int reserve = (maxQueue[idx] + 1) / 2;
+                const int lendCap = maxQueue[idx] - reserve;
+                freeSlots += std::max(0, lendCap - queued[idx]);
+            }
+        }
+        std::int32_t product = g.id;
+        const auto limit = r.Value<std::int32_t>(Call(r, module, "GetMaxCanProductNum", "System.Int32", {"System.Int32"}, {&product}));
+        int slotLimit = limit > 0 ? limit : Int(r, Row(r, "TDProducts", product), "get_numberLimit");
+        if (slotLimit <= 0) slotLimit = 99;
+        result[g.id] = static_cast<int>(std::min<std::int64_t>(kMaxGoodsPlanUnits, static_cast<std::int64_t>(freeSlots) * slotLimit));
+    }
+    return result;
+}
+
 inline void ReadMarket(Runtime& r, const std::vector<Building>& craftBuildings, std::vector<Good>& goods,
                        GoodsChain& chain, bool running, Clock::time_point& nextBoardRequest) {
     auto* store = Store(r);
@@ -1422,6 +1682,7 @@ inline void ReadMarket(Runtime& r, const std::vector<Building>& craftBuildings, 
     }
     Object* exchange{};
     const native::MethodInfo* price{};
+    std::map<int, int> basePriceByItem;
     try {
         exchange = Call(r, store, "get_ExchangeModule", "Lens.Gameplay.UI.Home.HomeStoreModule_Exchange");
         auto* info = exchange ? Call(r, exchange, "get_ExchangeInfoData", "Lens.Gameplay.UI.Home.HomeExchangeInfoData") : nullptr;
@@ -1430,6 +1691,22 @@ inline void ReadMarket(Runtime& r, const std::vector<Building>& craftBuildings, 
                 "System.Int32", {"System.Int32", "Lens.Gameplay.UI.Home.HomeStoreModule_Exchange.EExchangePriceState&"});
             auto* stateType = candidate ? r.Api().il2cpp_class_from_type(r.Api().v1.il2cpp_method_get_param(candidate, 1)) : nullptr;
             if (stateType && r.Matches(r.Api().v1.il2cpp_class_get_type(stateType), "@enum32")) price = candidate;
+        }
+        if (exchange && !price) {
+            if (auto* dicField = r.TryField(r.Api().v1.il2cpp_object_get_class(exchange), "type2ItemIdTplDIc",
+                    "System.Collections.Generic.Dictionary<System.Int32,System.Collections.Generic.Dictionary<System.Int32,Azur.Gameplay.Table.TDHomeExchangeItem>>")) {
+                if (auto* outer = r.Read<Object*>(exchange, dicField)) {
+                    for (auto* inner : r.Items(outer, 64)) {
+                        if (!inner) continue;
+                        for (auto* tpl : r.Items(inner, 4096)) {
+                            if (!tpl) continue;
+                            const int itemId = Int(r, tpl, "get_itemId");
+                            const int basePrice = Int(r, tpl, "get_price");
+                            if (itemId > 0 && basePrice > 0) basePriceByItem[itemId] = basePrice;
+                        }
+                    }
+                }
+            }
         }
     } catch (...) {
         price = nullptr;
@@ -1466,12 +1743,19 @@ inline void ReadMarket(Runtime& r, const std::vector<Building>& craftBuildings, 
         g.sell = 0;
         for (auto& material : g.materials)
             material.have = chain.stock[material.item];
-        if (g.locked || !exchange || !price) continue;
-        try {
-            std::int32_t state{};
-            const int val = r.Value<int>(r.Invoke(price, exchange, {&g.id, &state}));
-            if (val > 0) g.sell = val;
-        } catch (...) {}
+        if (g.locked) continue;
+        if (exchange && price) {
+            try {
+                std::int32_t state{};
+                const int val = r.Value<int>(r.Invoke(price, exchange, {&g.id, &state}));
+                if (val > 0) g.sell = val;
+            } catch (...) {}
+        }
+        if (g.sell <= 0) {
+            if (const auto it = basePriceByItem.find(g.out); it != basePriceByItem.end()) {
+                g.sell = static_cast<int>((static_cast<std::int64_t>(it->second) * std::max(0, 100 + g.price) + 50) / 100);
+            }
+        }
     }
     FillGoodsCraftable(goods, chain);
 }
@@ -1480,5 +1764,53 @@ inline void ReadMarket(Runtime& r, const std::vector<Building>& benches, std::ve
                        bool running, Clock::time_point& nextBoardRequest) {
     GoodsChain empty;
     ReadMarket(r, benches, goods, empty, running, nextBoardRequest);
+}
+
+// Live queued / ready final outputs across cooking pots and goods benches (excludes intermediates).
+inline std::vector<ActiveOutput> ReadActiveOutputs(Runtime& r, const std::vector<Building>& pots,
+                                                   const std::vector<CookRecipe>& recipes,
+                                                   const std::vector<Building>& benches,
+                                                   const std::vector<Good>& goods) {
+    std::vector<ActiveOutput> result;
+    std::map<int, std::pair<std::string, int>> cookByProduct;
+    for (const auto& rec : recipes) {
+        const std::string label = rec.name.empty() ? std::to_string(rec.id) : rec.name;
+        cookByProduct[rec.id] = {label, 0};
+        for (int q = 1; q <= 5; ++q) {
+            if (const int prod = CookProduct(r, rec.id, q); prod > 0)
+                cookByProduct[prod] = {label, q};
+        }
+    }
+    for (const auto& pot : pots) {
+        const std::string site = BuildingName(r, pot);
+        for (auto* entry : QueueItems(r, pot.data)) {
+            const int productId = static_cast<int>(r.Read<std::uint32_t>(entry, "productId", "System.UInt32"));
+            const int left = static_cast<int>(r.Read<std::uint32_t>(entry, "totalCount", "System.UInt32"));
+            const int done = static_cast<int>(r.Read<std::uint32_t>(entry, "finishCount", "System.UInt32"));
+            if (left + done <= 0) continue;
+            const auto it = cookByProduct.find(productId);
+            const std::string label = it != cookByProduct.end() ? it->second.first : ItemName(r, productId);
+            const int quality = it != cookByProduct.end() ? it->second.second : 0;
+            result.push_back({0, quality, label.empty() ? std::to_string(productId) : label, site, left, done});
+        }
+    }
+    std::map<int, const Good*> goodById;
+    for (const auto& g : goods) goodById[g.id] = &g;
+    for (const auto& bench : benches) {
+        const std::string site = BuildingName(r, bench);
+        for (auto* entry : QueueItems(r, bench.data)) {
+            const int productId = static_cast<int>(r.Read<std::uint32_t>(entry, "productId", "System.UInt32"));
+            const int left = static_cast<int>(r.Read<std::uint32_t>(entry, "totalCount", "System.UInt32"));
+            const int done = static_cast<int>(r.Read<std::uint32_t>(entry, "finishCount", "System.UInt32"));
+            if (left + done <= 0) continue;
+            const auto it = goodById.find(productId);
+            if (it == goodById.end()) continue;  // skip intermediate items on studio/workbench
+            const auto* g = it->second;
+            const int yield = std::max(1, g->yield);
+            const std::string label = !g->name.empty() ? g->name : ItemName(r, g->out);
+            result.push_back({1, 0, label.empty() ? std::to_string(g->out) : label, site, left * yield, done * yield});
+        }
+    }
+    return result;
 }
 } // namespace cabbird::plugins::workshop

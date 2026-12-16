@@ -73,6 +73,22 @@ struct Resume {
 };
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Resume, enabled, hatch, cook, goods, smart, cookLeft, goodsLeft, rising)
 
+struct DailyOutputEntry {
+    int kind{};     // 0 = cook, 1 = goods
+    int id{};
+    int quality{};  // 1..5 for cook, 0 if unknown / goods
+    std::string name;
+    std::uint64_t count{};
+    bool operator==(const DailyOutputEntry&) const = default;
+};
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(DailyOutputEntry, kind, id, quality, name, count)
+struct DailyOutputStats {
+    std::string date;
+    std::vector<DailyOutputEntry> entries;
+    bool operator==(const DailyOutputStats&) const = default;
+};
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(DailyOutputStats, date, entries)
+
 struct Settings {
     int trees{3}, target{}, cotton{1};
     int planInitialized{0};
@@ -115,7 +131,7 @@ class Panel final {
         StartHut, StopHut, HutStepOnce, HutWithdraw, HutDeposit,
         StartSmart, StopSmart,
         StartOffline, StopOffline,
-        BuySeeds, ResetShopSkip
+        BuySeeds, ResetShopSkip, ResetOutput
     };
     struct Command {
         Kind kind{};
@@ -147,6 +163,8 @@ class Panel final {
         std::string marketError;
         std::vector<Site> benches;
         std::vector<Site> craftSites;
+        std::vector<ActiveOutput> activeOutputs;
+        DailyOutputStats dailyOutput;
         std::map<int, int> cookLeft, goodsLeft;
         std::uint64_t hatched{}, cooked{}, crafted{}, collected{};
         int cardSkipped{};  // wanted eggs skipped for lack of catch cards at the last check
@@ -176,6 +194,21 @@ public:
         } catch (...) {
             Log("invalid saved workshop runs; not picking them up");
         }
+        const auto outputStat = outputStatsStore_.Bind(host, "home-automation-v2-output-stats", OutputStatsSchema());
+        if (!Succeeded(outputStat)) return outputStat;
+        try {
+            if (const auto json = outputStatsStore_.Read()) {
+                auto loaded = json->get<DailyOutputStats>();
+                if (loaded.date == TodayDate()) {
+                    outputStats_ = std::move(loaded);
+                    local_.dailyOutput = outputStats_;
+                    status_ = local_;
+                }
+            }
+        } catch (...) {
+            Log("invalid saved output stats; starting fresh");
+        }
+        EnsureOutputDate();
         const auto profile = sdk::LoadProfile(sdk::Host(host), "compatibility.profile.json",
             {"ap", "GameAssembly.dll", "il2cpp", "cabbird.home.v2"});
         if (profile) {
@@ -228,6 +261,7 @@ public:
         craftSites_.clear();
         buildingMeta_.clear();
         local_.craftSites.clear();
+        local_.activeOutputs.clear();
         offlineFrozenPlan_ = {};
         local_.hatching = local_.cooking = local_.crafting = local_.hutManaging = local_.hutPending =
             local_.smartRunning = local_.offlineRunning = local_.buyingSeeds = false;
@@ -266,7 +300,8 @@ public:
     // Lifecycle domain.
     bool Stop() {
         const bool settings = config_.Stop();
-        return resume_.Stop() && settings;
+        const bool stats = outputStatsStore_.Stop();
+        return resume_.Stop() && settings && stats;
     }
 
 private:
@@ -301,6 +336,15 @@ private:
                              {"goods", ToggleSchema()}, {"smart", ToggleSchema()},
                              {"cookLeft", ListSchema(left)}, {"goodsLeft", ListSchema(left)},
                              {"rising", ListSchema(IntegerSchema(1, kMaximumId))}});
+    }
+    static Json OutputStatsSchema() {
+        const auto entry = ObjectSchema({{"kind", IntegerSchema(0, 1)},
+                                         {"id", IntegerSchema(1, kMaximumId)},
+                                         {"quality", IntegerSchema(0, kQualities)},
+                                         {"name", {{"type", "string"}, {"maxLength", 128}}},
+                                         {"count", IntegerSchema(0, 1000000000)}});
+        return ObjectSchema({{"date", {{"type", "string"}, {"maxLength", 32}}},
+                             {"entries", ListSchema(entry)}});
     }
     // Load: turns the saved runs into starts with the targets they had left.
     void Restore(const Resume& saved) {
@@ -443,16 +487,20 @@ private:
         return std::to_string(recipe);
     }
     void Refresh(Runtime& r, int detail, const Settings& settings) {
+        EnsureOutputDate();
         local_.stakes = hatchery_.Stakes(r);
         local_.kinds = hatchery_.Kinds(r);
         local_.recipes = CookRecipes(r, layout_, cookSites_);
-        local_.pots = cook_.Sites(r, CookBuildings(r, layout_));
+        const auto pots = CookBuildings(r, layout_);
+        local_.pots = cook_.Sites(r, pots);
         local_.goods = Goods(r, layout_, goodsSites_);
         const auto benches = GoodsBuildings(r, layout_);
         local_.benches = goods_.Sites(r, benches);
+        local_.activeOutputs = ReadActiveOutputs(r, pots, local_.recipes, benches, local_.goods);
+        local_.dailyOutput = outputStats_;
         if ((crafting_ ? goodsRun_ : settings).goodsMode == 2 && !local_.goods.empty()) {
             const auto chainBuildings =
-                ReadGoodsChain(r, layout_, local_.goods, goodsSites_, goodsChain_, craftSites_, &buildingMeta_);
+                ReadGoodsChain(r, layout_, local_.goods, goodsSites_, goodsChain_, craftSites_, &buildingMeta_, &unsupportedRecipes_);
             std::set<std::uint32_t> benchGuids;
             for (const auto& b : benches) benchGuids.insert(b.guid);
             std::vector<Building> extraBuildings;
@@ -552,6 +600,45 @@ private:
         }
     }
 
+    static std::string TodayDate() {
+        const auto now = std::time(nullptr);
+        std::tm local{};
+        char buf[16]{};
+        if (localtime_s(&local, &now) == 0 && std::strftime(buf, sizeof(buf), "%Y-%m-%d", &local) > 0)
+            return buf;
+        return "unknown";
+    }
+    static std::string TruncateUtf8(const std::string& text, std::size_t maxBytes) {
+        if (text.size() <= maxBytes) return text;
+        std::size_t len = maxBytes;
+        while (len > 0 && (static_cast<unsigned char>(text[len]) & 0xC0) == 0x80) --len;
+        return text.substr(0, len);
+    }
+    void EnsureOutputDate() {
+        const auto today = TodayDate();
+        if (outputStats_.date == today) return;
+        outputStats_.date = today;
+        outputStats_.entries.clear();
+        local_.dailyOutput = outputStats_;
+        if (!outputStatsStore_.Queue(Json(outputStats_))) Log("daily output stats could not be queued for saving");
+    }
+    void RecordFinalOutput(int kind, int id, int quality, const std::string& name, std::uint64_t units) {
+        if (id <= 0 || id > kMaximumId || units == 0) return;
+        EnsureOutputDate();
+        const int clampQ = std::clamp(quality, 0, kQualities);
+        const std::string safeName = TruncateUtf8(name.empty() ? std::to_string(id) : name, 128);
+        auto it = std::find_if(outputStats_.entries.begin(), outputStats_.entries.end(),
+            [&](const DailyOutputEntry& e) { return e.kind == kind && e.id == id && e.quality == clampQ; });
+        if (it != outputStats_.entries.end()) {
+            it->name = safeName;
+            it->count = std::min<std::uint64_t>(1000000000ULL, it->count + units);
+        } else if (outputStats_.entries.size() < kMaximumEntries) {
+            outputStats_.entries.push_back({kind, id, clampQ, safeName, std::min<std::uint64_t>(1000000000ULL, units)});
+        }
+        local_.dailyOutput = outputStats_;
+        if (!outputStatsStore_.Queue(Json(outputStats_))) Log("daily output stats could not be queued for saving");
+    }
+
     void TickCook(Runtime& r) {
         std::vector<std::pair<Order, int>> orders;
         for (const auto& job : cookRun_.cook) {
@@ -571,6 +658,13 @@ private:
         const auto result = cook_.Tick(r, CookBuildings(r, layout_), orders,
             [&](int building, int recipe) { return cookSites_[recipe].contains(building); }, true, settingsSeen_.cookCollect != 0,
             settingsSeen_.confirmWait);
+        if (result.confirmedKey > 0) {
+            int quality = 1;
+            if (const auto* job = FindCook(cookRun_, result.confirmedKey))
+                quality = job->custom ? 0 : job->quality;
+            RecordFinalOutput(0, result.confirmedKey, quality, RecipeName(result.confirmedKey),
+                              static_cast<std::uint64_t>(std::max(0, result.confirmedUnits)));
+        }
         Account(result, local_.cookLeft, local_.cooked, cooking_, cookHome_, false, local_.pots, settingsSeen_.cookCollect != 0,
             [&](int key) { return RecipeName(key); }, kCookMessages);
     }
@@ -595,9 +689,12 @@ private:
         std::vector<std::pair<Order, int>> orders;
         const bool smart = goodsRun_.goodsMode == 2;
         const bool autoBatch = smart && goodsRun_.goodsAutoBatch != 0;
+        const auto buildings = smart ? ChainBuildings(r, layout_, craftSites_) : GoodsBuildings(r, layout_);
         if (smart && local_.marketError.empty()) {
             const int planBatch = autoBatch ? kMaxGoodsPlanUnits : goodsRun_.goodsBatch;
-            orders = PlanGoods(FilterGoods(local_.goods, goodsRun_.goodsSelected), goodsChain_, planBatch);
+            const auto selectedGoods = FilterGoods(local_.goods, goodsRun_.goodsSelected);
+            const auto freeBenchCap = ComputeFreeBenchCapacity(r, buildings, selectedGoods, craftSites_, buildingMeta_);
+            orders = PlanGoods(selectedGoods, goodsChain_, planBatch, &freeBenchCap);
         }
         for (const auto& [recipe, left] : local_.goodsLeft) {
             const auto good = std::find_if(local_.goods.begin(), local_.goods.end(), [&](const Good& e) { return e.id == recipe; });
@@ -609,7 +706,19 @@ private:
             }
             orders.emplace_back(std::move(order), left);
         }
-        const auto buildings = smart ? ChainBuildings(r, layout_, craftSites_) : GoodsBuildings(r, layout_);
+        if (goodsRun_.goodsMode == 1 && orders.size() > 1) {
+            const auto rarityOf = [&](int id) {
+                for (const auto& g : local_.goods)
+                    if (g.id == id) return g.rarity;
+                return 0;
+            };
+            std::sort(orders.begin(), orders.end(), [&](const auto& a, const auto& b) {
+                const int ra = rarityOf(a.first.recipe);
+                const int rb = rarityOf(b.first.recipe);
+                if (ra != rb) return ra > rb;
+                return a.first.recipe < b.first.recipe;
+            });
+        }
         const auto& allowedSites = smart ? craftSites_ : goodsSites_;
         const auto result = goods_.Tick(r, buildings, orders,
             [&](int building, int recipe) {
@@ -618,6 +727,15 @@ private:
             },
             false, settingsSeen_.goodsCollect != 0, settingsSeen_.confirmWait, smart, autoBatch,
             smart ? &buildingMeta_ : nullptr);
+        if (result.confirmedKey > 0) {
+            for (const auto& g : local_.goods) {
+                if (g.id != result.confirmedKey) continue;
+                const auto qty = static_cast<std::uint64_t>(std::max(0, result.confirmedUnits)) *
+                                 static_cast<std::uint64_t>(std::max(1, g.yield));
+                RecordFinalOutput(1, g.id, 0, Label(g.out, g.name), qty);
+                break;
+            }
+        }
         Account(result, local_.goodsLeft, local_.crafted, crafting_, goodsHome_, goodsRun_.goodsMode != 0, local_.benches,
             settingsSeen_.goodsCollect != 0, [&](int key) { return GoodName(key); }, kGoodsMessages, smart);
     }
@@ -680,14 +798,42 @@ private:
 
     void CheckHutTip(Runtime& r, Clock::time_point now) {
         if (now < nextTipCheck_ || !(hutManaging_ || offlineRunning_ || hutController_.Pending() ||
-                                     (smartRunning_ && settingsSeen_.smartHut))) return;
+                                     (smartRunning_ && settingsSeen_.smartHut) ||
+                                     crafting_ || cooking_ ||
+                                     goods_.HasPending() || cook_.HasPending() || smartCookProducer_.HasPending()))
+            return;
         nextTipCheck_ = now + 1s;
         try {
-            if (!production::CloseMissingSeedTip(r)) return;
-            const auto op = hutController_.PendingOp();
-            hutController_.Reject();
-            Note(F("hut.log.missing_seed", "Dismissed missing seed notice, refreshing hut in 10s ({0})",
-                   {op.name.empty() ? "-" : op.name}));
+            const auto tip = production::CloseNetCommonTip(r);
+            if (tip == production::DismissedTip::None) return;
+            if (tip == production::DismissedTip::MissingSeed) {
+                const auto op = hutController_.PendingOp();
+                hutController_.Reject();
+                Note(F("hut.log.missing_seed", "Dismissed missing seed notice, refreshing hut in 10s ({0})",
+                       {op.name.empty() ? "-" : op.name}));
+                return;
+            }
+            if (const int rejectedGoods = goods_.RejectPending(); rejectedGoods > 0) {
+                unsupportedRecipes_.insert(rejectedGoods);
+                std::erase_if(goodsChain_.recipes, [&](const CraftRecipe& rec) { return rec.id == rejectedGoods; });
+                Note(F("workshop.log.select_material_skip",
+                       "Dismissed select-material mismatch notice and skipped {0}", {GoodName(rejectedGoods)}));
+                Log("Select-material mismatch on recipe " + std::to_string(rejectedGoods) + ": " +
+                        DescribeProductGetters(r, rejectedGoods), CABBIRD_CORE_LOG_LEVEL_V1_WARNING);
+                return;
+            }
+            if (const int rejectedCook = cook_.RejectPending(); rejectedCook > 0) {
+                Note(F("workshop.log.select_material_skip",
+                       "Dismissed select-material mismatch notice and skipped {0}", {RecipeName(rejectedCook)}));
+                return;
+            }
+            if (const int rejectedSmart = smartCookProducer_.RejectPending(); rejectedSmart > 0) {
+                const int rid = rejectedSmart / 10;
+                Note(F("workshop.log.select_material_skip",
+                       "Dismissed select-material mismatch notice and skipped {0}", {RecipeName(rid)}));
+                return;
+            }
+            Note(T("workshop.log.select_material_dismissed", "Dismissed select-material mismatch notice"));
         } catch (const std::exception& error) {
             nextTipCheck_ = now + 30s;
             Log(std::string("Seed notice check failed: ") + error.what());
@@ -861,6 +1007,7 @@ private:
                            {rname, std::to_string(q), std::to_string(res.sentUnits), stock}));
                 } else if (res.confirmedKey) {
                     local_.smartCooked += static_cast<std::uint64_t>(res.confirmedUnits);
+                    RecordFinalOutput(0, rid, q, rname, static_cast<std::uint64_t>(std::max(0, res.confirmedUnits)));
                     Note(F("smart.log.cooked", "Smart cook confirmed {0} ({1}★) × {2}",
                            {rname, std::to_string(q), std::to_string(res.confirmedUnits)}));
                 } else {
@@ -960,6 +1107,12 @@ private:
             seedShop_.ResetSkipped();
             local_.shopSkipped = 0;
             Note(T("shop.log.reset_skip", "Cleared today's skipped seed purchases"));
+            break;
+        case Kind::ResetOutput:
+            outputStats_.date = TodayDate();
+            outputStats_.entries.clear();
+            local_.dailyOutput = outputStats_;
+            if (!outputStatsStore_.Queue(Json(outputStats_))) Log("daily output stats could not be queued for saving");
             break;
         case Kind::StartHut:
             settingsSeen_ = command.settings;
@@ -1281,8 +1434,11 @@ private:
         }
         if (shown_.pots.empty()) Text(T("workshop.cook.no_site", "No cooking pot in the home"));
         for (const auto& pot : shown_.pots)
-            Text(F("workshop.site", "Queue {0}/{1}, {2} in production, {3} ready",
-                   {std::to_string(pot.queued), std::to_string(pot.max), std::to_string(pot.left), std::to_string(pot.done)}));
+            Text(pot.name.empty()
+                     ? F("workshop.site", "Queue {0}/{1}, {2} in production, {3} ready",
+                         {std::to_string(pot.queued), std::to_string(pot.max), std::to_string(pot.left), std::to_string(pot.done)})
+                     : F("workshop.site_named", "{0}  Queue {1}/{2}, {3} in production, {4} ready",
+                         {pot.name, std::to_string(pot.queued), std::to_string(pot.max), std::to_string(pot.left), std::to_string(pot.done)}));
         Check(T("workshop.collect", "Collect finished products"), s.cookCollect);
         if (shown_.recipes.empty()) return;
         DrawCookDetail(running);
@@ -1391,8 +1547,11 @@ private:
         }
         if (shown_.benches.empty()) Text(T("workshop.goods.no_site", "No workbench or studio in the home"));
         for (const auto& bench : shown_.benches)
-            Text(F("workshop.site", "Queue {0}/{1}, {2} in production, {3} ready",
-                   {std::to_string(bench.queued), std::to_string(bench.max), std::to_string(bench.left), std::to_string(bench.done)}));
+            Text(bench.name.empty()
+                     ? F("workshop.site", "Queue {0}/{1}, {2} in production, {3} ready",
+                         {std::to_string(bench.queued), std::to_string(bench.max), std::to_string(bench.left), std::to_string(bench.done)})
+                     : F("workshop.site_named", "{0}  Queue {1}/{2}, {3} in production, {4} ready",
+                         {bench.name, std::to_string(bench.queued), std::to_string(bench.max), std::to_string(bench.left), std::to_string(bench.done)}));
         if (s.goodsMode == 2 && !shown_.craftSites.empty()) {
             int totalQueued{}, totalMax{}, totalLeft{}, totalDone{};
             for (const auto& site : shown_.craftSites) {
@@ -1540,6 +1699,76 @@ private:
             return;
         }
         for (auto it = shown_.log.rbegin(); it != shown_.log.rend(); ++it) Wrapped(*it);
+        ui_->end_child(ui_->user);
+    }
+    std::string OutputProductLabel(int kind, const std::string& name, int quality) const {
+        if (kind == 0 && quality > 0)
+            return F("workshop.output.dish_quality", "{0} ({1}*)", {name, std::to_string(quality)});
+        return name;
+    }
+    void DrawOutput() {
+        using std::to_string;
+        std::uint64_t totalCook{}, totalGoods{};
+        for (const auto& e : shown_.dailyOutput.entries) {
+            if (e.kind == 0) totalCook += e.count;
+            else totalGoods += e.count;
+        }
+        Text(F("workshop.output.summary", "Today's final output: {0} (Goods {1}, Cook {2})",
+               {to_string(totalCook + totalGoods), to_string(totalGoods), to_string(totalCook)}));
+        SameLine();
+        if (Button(T("workshop.output.reset", "Clear today") + "##output-reset", !shown_.dailyOutput.entries.empty())) {
+            Send(Kind::ResetOutput);
+            Exchange();
+        }
+        if (!ui_->begin_child(ui_->user, StringView("workshop-output"), 0, 0, 0)) {
+            ui_->end_child(ui_->user);
+            return;
+        }
+        Text(T("workshop.output.active", "In production (final products)"));
+        if (shown_.activeOutputs.empty()) {
+            Text(T("workshop.output.active_empty", "No final products currently in production"));
+        } else if (ui_->begin_table(ui_->user, StringView("workshop-output-active-table"), 5, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
+            ui_->table_next_row(ui_->user);
+            if (Column()) Text(T("workshop.col.kind", "Category"));
+            if (Column()) Text(T("workshop.col.product", "Product"));
+            if (Column()) Text(T("workshop.col.site", "Building"));
+            if (Column()) Text(T("workshop.col.in_prod", "In production"));
+            if (Column()) Text(T("workshop.col.ready", "Ready"));
+            for (const auto& row : shown_.activeOutputs) {
+                ui_->table_next_row(ui_->user);
+                if (Column()) Text(row.kind == 0 ? T("workshop.output.kind_cook", "Cook") : T("workshop.output.kind_goods", "Goods"));
+                if (Column()) Text(OutputProductLabel(row.kind, row.name, row.quality));
+                if (Column()) Text(row.site.empty() ? std::string{"-"} : row.site);
+                if (Column()) Text(to_string(row.left));
+                if (Column()) Text(to_string(row.done));
+            }
+            ui_->end_table(ui_->user);
+        }
+        ui_->separator(ui_->user);
+        Text(F("workshop.output.today", "Produced today ({0})",
+               {shown_.dailyOutput.date.empty() ? TodayDate() : shown_.dailyOutput.date}));
+        if (shown_.dailyOutput.entries.empty()) {
+            Text(T("workshop.output.today_empty", "No final output recorded today"));
+        } else if (ui_->begin_table(ui_->user, StringView("workshop-output-today-table"), 3, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
+            ui_->table_next_row(ui_->user);
+            if (Column()) Text(T("workshop.col.kind", "Category"));
+            if (Column()) Text(T("workshop.col.product", "Product"));
+            if (Column()) Text(T("workshop.col.today_count", "Today's output"));
+            auto sorted = shown_.dailyOutput.entries;
+            std::sort(sorted.begin(), sorted.end(), [](const DailyOutputEntry& a, const DailyOutputEntry& b) {
+                if (a.kind != b.kind) return a.kind > b.kind;
+                if (a.count != b.count) return a.count > b.count;
+                if (a.id != b.id) return a.id < b.id;
+                return a.quality > b.quality;
+            });
+            for (const auto& e : sorted) {
+                ui_->table_next_row(ui_->user);
+                if (Column()) Text(e.kind == 0 ? T("workshop.output.kind_cook", "Cook") : T("workshop.output.kind_goods", "Goods"));
+                if (Column()) Text(OutputProductLabel(e.kind, e.name, e.quality));
+                if (Column()) Text(to_string(e.count));
+            }
+            ui_->end_table(ui_->user);
+        }
         ui_->end_child(ui_->user);
     }
     void DrawPreview() {
@@ -2000,13 +2229,13 @@ private:
         }
 
         ui_->separator(ui_->user);
-        Wrapped(F("preview.rotation", "Next rotation including stored seeds, one stack at a time (about {0} crops per seed)",
-                  {to_string(production::kEstimatedYield)}));
+        Wrapped(T("preview.rotation", "Next rotation (by per-seed min yield)"));
         if (p.hasSchedule) {
-            if (ui_->begin_table(ui_->user, StringView("overview-schedule-table"), 5, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
+            if (ui_->begin_table(ui_->user, StringView("overview-schedule-table"), 6, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
                 ui_->table_next_row(ui_->user);
                 if (Column()) Text(T("preview.col.seed", "Seed"));
                 if (Column()) Text(T("offline.col.grow", "Grow time"));
+                if (Column()) Text(T("preview.col.yield", "Min yield"));
                 if (Column()) Text(T("preview.col.planted", "Planted"));
                 if (Column()) Text(T("preview.col.target_plots", "Target plots"));
                 if (Column()) Text(T("preview.col.deposit_now", "Deposit"));
@@ -2016,6 +2245,7 @@ private:
                     ui_->table_next_row(ui_->user);
                     if (Column()) Text(it->second.name);
                     if (Column()) Text(it->second.growSec > 0 ? FormatDuration(it->second.growSec) : std::string{"-"});
+                    if (Column()) Text(to_string(it->second.yield()));
                     if (Column()) Text(to_string(it->second.planted));
                     if (Column()) Text(to_string(p.targetPlots.at(id)));
                     if (Column()) Text(to_string(p.sow.contains(id) ? p.sow.at(id) : 0));
@@ -2185,6 +2415,7 @@ private:
         tab(T("workshop.tab.hatch", "Hatching"), [&] { DrawHatch(); });
         tab(T("workshop.tab.cook", "Cooking"), [&] { DrawCook(); });
         tab(T("workshop.tab.goods", "Goods"), [&] { DrawGoods(); });
+        tab(T("workshop.tab.output", "Output"), [&] { DrawOutput(); });
         tab(T("workshop.tab.options", "Options"), [&] { DrawOptions(); });
         tab(T("workshop.tab.log", "Log"), [&] { DrawLog(); });
         ui_->end_tab_bar(ui_->user);
@@ -2195,6 +2426,7 @@ private:
     const CabbirdUiServiceV1* ui_{};
     ConfigStore config_;
     ConfigStore resume_;
+    ConfigStore outputStatsStore_;
     std::atomic_bool resumeEnabled_{true};  // Render writes, Game reads
     Resume resumeSaved_;                    // Game: last state written
     std::vector<Command> resumed_;          // Load fills, Game sends once: the last session's runs
@@ -2238,8 +2470,9 @@ private:
     std::map<int, BuildingMeta> buildingMeta_;
     GoodsChain goodsChain_;
     std::vector<CookRecipe> smartCookRecipes_;
-    std::set<int> rising_;
+    std::set<int> rising_, unsupportedRecipes_;
     std::vector<Command> work_;
+    DailyOutputStats outputStats_;
     Shared local_;
     Settings hatchRun_, cookRun_, goodsRun_, settingsSeen_;
     bool hatching_{}, cooking_{}, crafting_{}, hutManaging_{}, smartRunning_{}, offlineRunning_{}, buyingSeeds_{};

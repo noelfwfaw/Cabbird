@@ -12,11 +12,17 @@
 namespace cabbird::plugins::production {
 using Count = std::int64_t;
 
+// Fallback crop yield per seed when per-seed drop metadata is unavailable.
+constexpr int kEstimatedYield = 4;
+constexpr int kHutStackCap = 999;
+
 struct Seed {
     std::string name;
     int bag{}, hut{}, planted{};
     int growSec{};
+    int minYield{kEstimatedYield};
     Count stock() const { return Count(bag) + hut; }
+    int yield() const { return minYield > 0 ? minYield : kEstimatedYield; }
 };
 struct Ingredient {
     int item{};
@@ -87,10 +93,6 @@ struct Plan {
     bool hasSchedule{};
 };
 
-// Only for forecasting. Price, bonus harvests and seed refunds do not count as stock.
-// shortcut: The common yield is a forecast until per-crop yield data is available.
-constexpr int kEstimatedYield = 4;
-constexpr int kHutStackCap = 999;
 
 inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoal>& goals,
                     const std::vector<int>& prioritySeeds, bool prioritize) {
@@ -165,7 +167,7 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
         const auto it = data.seeds.find(seedId);
         if (it == data.seeds.end()) return 0;
         const Count used = usedCrop.contains(seedId) ? usedCrop.at(seedId) : 0;
-        const Count gross = (Count(it->second.planted) + extraSeeds) * kEstimatedYield;
+        const Count gross = (Count(it->second.planted) + extraSeeds) * it->second.yield();
         return std::max<Count>(0, gross - used);
     };
 
@@ -279,7 +281,7 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
                 const auto& seed = data.seeds.at(item.seed);
                 const int assigned = plan.sow.contains(item.seed) ? plan.sow.at(item.seed) : 0;
                 if (assigned >= seed.stock()) continue;
-                const Count gross = (Count(seed.planted) + assigned) * kEstimatedYield;
+                const Count gross = (Count(seed.planted) + assigned) * seed.yield();
                 const Count used = usedCrop.contains(item.seed) ? usedCrop.at(item.seed) : 0;
                 const Count deficit = used - gross;
                 if (deficit > maxDeficit) {
@@ -422,7 +424,7 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
                     const auto& seed = data.seeds.at(item.seed);
                     const int assigned = plan.sow.contains(item.seed) ? plan.sow.at(item.seed) : 0;
                     if (assigned >= seed.stock()) continue;
-                    const Count gross = (Count(seed.planted) + assigned) * kEstimatedYield;
+                    const Count gross = (Count(seed.planted) + assigned) * seed.yield();
                     const Count used = usedCrop.contains(item.seed) ? usedCrop.at(item.seed) : 0;
                     const Count deficit = used - gross;
                     if (deficit > maxDeficit) {
@@ -539,7 +541,7 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
                             const auto& s = data.seeds.at(item.seed);
                             if (s.stock() + s.planted <= 0) { ok = false; break; }
                             oRawStock[item.seed] = std::max<Count>(oRawStock[item.seed], item.raw);
-                            const Count availCrops = item.raw + (Count(s.planted) + s.stock()) * kEstimatedYield;
+                            const Count availCrops = item.raw + (Count(s.planted) + s.stock()) * s.yield();
                             const Count sup = item.stock + item.queued +
                                               (availCrops / std::max(1, item.input)) * std::max(1, item.output);
                             rc.second = std::max(rc.second, sup);
@@ -594,14 +596,15 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
                             if (assigned == 0 && plan.targetOrder.size() + recPlots.size() >= 11) continue;
                             const Count needCrops = std::max<Count>(0, oSeedCrops[item.seed] -
                                 (oRawStock.contains(item.seed) ? oRawStock.at(item.seed) : 0));
-                            const Count maxByCrops = (needCrops + kEstimatedYield - 1) / kEstimatedYield;
+                            const int y = seed.yield();
+                            const Count maxByCrops = (needCrops + y - 1) / y;
                             const Count maxPlots = std::min<Count>(
                                 {Count(plan.rotation), Count(seed.planted) + seed.stock(), maxByCrops});
                             if (assigned >= maxPlots) continue;
 
                             const int key = itemKey(vg.quality, item);
                             const double rawBase = oRawStock.contains(item.seed) ? static_cast<double>(oRawStock.at(item.seed)) : 0.0;
-                            const double effCrops = rawBase + static_cast<double>(assigned) * kEstimatedYield * cycles(item.seed);
+                            const double effCrops = rawBase + static_cast<double>(assigned) * y * cycles(item.seed);
                             const double effSup = static_cast<double>(oDirect[key] + oQueue[key]) +
                                                   (effCrops / std::max(1, item.input)) * std::max(1, item.output);
                             const double ratio = effSup / static_cast<double>(std::max<Count>(1, oWeight[key]));
@@ -775,7 +778,7 @@ inline OfflinePlan PlanOffline(const Snapshot& data, int trees, const std::vecto
                     const auto& s = data.seeds.at(item.seed);
                     rawStock[item.seed] = std::max<Count>(rawStock[item.seed], item.raw);
                     const Count seedMax = std::min<Count>(kHutStackCap, s.stock());
-                    const Count maxCrops = item.raw + (Count(s.planted) + seedMax) * kEstimatedYield;
+                    const Count maxCrops = item.raw + (Count(s.planted) + seedMax) * s.yield();
                     const Count outSup = item.stock + item.queued +
                                          (maxCrops / std::max(1, item.input)) * std::max(1, item.output);
                     gc.maxSup = std::max(gc.maxSup, outSup);
@@ -828,7 +831,7 @@ inline OfflinePlan PlanOffline(const Snapshot& data, int trees, const std::vecto
                 if (assigned == 0 && out.order.size() >= 11) continue;
                 if (assigned >= std::min<Count>(kHutStackCap, seed.stock())) continue;
                 const Count curCrops = (rawStock.contains(item.seed) ? rawStock.at(item.seed) : 0) +
-                                       (Count(seed.planted) + assigned) * kEstimatedYield;
+                                       (Count(seed.planted) + assigned) * seed.yield();
                 if (curCrops >= maxSeedCrops[item.seed]) continue;
 
                 const int key = itemKey(vg.quality, item);
