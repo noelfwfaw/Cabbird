@@ -2,6 +2,7 @@
 // The host owns scheduling, configuration, windows and the game-thread runtime
 #include "cabbird/plugin_support/automation.hpp"
 #include "cabbird/plugin_support/feature_hotkeys.hpp"
+#include "cabbird/plugin_support/home_names.hpp"
 #include "home_native.hpp"
 #include "reward_mute.hpp"
 #include "mill_panel.hpp"

@@ -4,8 +4,8 @@
   "name": "Combat Tools",
   "author": "Cabbird / Sakuya",
   "license": "AGPL-3.0-only",
-  "version": "1.1.0",
-  "description": "Energy, stealth, capture cooldown, monster behavior, infinite sprint, kill aura and Kibo ring (NPC)",
+  "version": "1.2.0",
+  "description": "Energy, stealth, capture cooldown, monster behavior, infinite sprint and Kibo ring (NPC)",
   "entry": "plugin.dll",
   "api": {
     "major": 1,

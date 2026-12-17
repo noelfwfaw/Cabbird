@@ -1,8 +1,10 @@
 #pragma once
 
 #include "cabbird/plugin_support/automation.hpp"
+#include "task_books.hpp"
 #include "guides.hpp"
 #include "tasks.hpp"
+#include "quest_accept.hpp"
 #include "rewards.hpp"
 #include "cabbird/sdk/localization.hpp"
 #include "cabbird/sdk/profile.hpp"
@@ -20,11 +22,11 @@ using namespace cabbird::sdk;
 using namespace cabbird::plugins::automation;
 using cabbird::plugins::Status;
 
-enum Options : std::uint32_t { AutoPick = 1, SkipAnimation = 2, CloseTutorial = 4, SkipGuide = 8, SafeGuard = 16 };
+enum Options : std::uint32_t { AutoPick = 1, SkipAnimation = 2, CloseTutorial = 4, SkipGuide = 8 };
 enum Action : std::uint32_t {
     SkipCurrent = 1, StartBulk = 2, StopBulk = 4, Unstuck = 8, Dismiss = 16,
     AdvanceTask = 32, StopTask = 64, RescueTask = 128, FindTask = 256, TeleportTask = 512,
-    CloseTutorialOnce = 1024, SkipGuideOnce = 2048
+    CloseTutorialOnce = 1024, SkipGuideOnce = 2048, AcceptSideQuests = 4096
 };
 
 struct Reward final { const char* id; const char* key; const char* english; };
@@ -40,6 +42,29 @@ inline constexpr Reward kRewards[]{
     {"tower", "reward.tower", "Tower"}
 };
 inline constexpr std::uint32_t kAllRewards = (1U << std::size(kRewards)) - 1;
+
+// A modal can keep the story idle while preventing task objects from loading.
+// During automatic story skip, avoid checking unrelated pages unless a book is open.
+inline const char* TaskPageBlocker(game::Values& values, bool booksOnly = false) {
+    try {
+        auto& r = values.r;
+        const auto* opened = r.TryMethod("Azur.Gameplay.UI.UIManager", "IsPageOpeningOrOpened",
+                                         "System.Boolean", {"System.String"}, true);
+        if (!opened) return nullptr;
+        auto showing = [&](const char* name) {
+            return values.Bool(r.Invoke(opened, nullptr, {r.String(name)}));
+        };
+        const bool book = showing("pageLibraryBookBrowse");
+        if (booksOnly && !book) return nullptr;
+        if (showing("pageTaskSubmit")) return "error.task-submit";
+        if (showing("pageReward") || showing("pageGachaShow")) return "error.task-reward";
+        if (showing("pageGuideInfoWindow") || showing("pageGuideBossInfo")) return "error.task-tutorial";
+        return book ? "error.task-book" : nullptr;
+    } catch (const std::exception&) {
+        // UI metadata may be unavailable during a scene change. Keep the other tasks running.
+        return nullptr;
+    }
+}
 
 class Extension final {
 public:
@@ -64,22 +89,18 @@ public:
 
     void Update() {
         wants_skip_ = false;
+        auto_skip_ready_ = false;
         const auto status = il2cpp_->with_runtime_v2(il2cpp_->user, Tick, this);
         if (!Succeeded(status)) Report("error.runtime", "Story extension Game callback is unavailable", false);
     }
     bool WantsSkip() const noexcept { return wants_skip_; } // Game only.
-    void SetIntentFlags(bool auto_skip, bool unlock_skip) noexcept {
+    void SetAutoSkipIntent(bool auto_skip) noexcept {
         auto_skip_intent_.store(auto_skip, std::memory_order_relaxed);
-        unlock_skip_intent_.store(unlock_skip, std::memory_order_relaxed);
     }
-    [[nodiscard]] bool GuardBlocksAutoSkip() const noexcept {
-        return guard_blocks_auto_.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] bool GuardBlocksUnlock() const noexcept {
-        return guard_blocks_unlock_.load(std::memory_order_acquire);
-    }
+    [[nodiscard]] bool AutoSkipReady() const noexcept { return auto_skip_ready_; } // Game only.
+    [[nodiscard]] bool BulkActive() const noexcept { return bulk_.load(std::memory_order_relaxed); } // Game only.
     void AfterSkip(bool skipped) noexcept {
-        dialog_fallback_ = !skipped && (skip_once_until_ != 0 || bulk_.load());
+        dialog_fallback_ = !skipped && (skip_once_until_ != 0 || (bulk_.load() && auto_skip_ready_));
         if (!skipped) return;
         skip_once_until_ = 0;
         animation_attempted_ = true;
@@ -87,13 +108,13 @@ public:
     }
     CabbirdStatusV1 Cleanup() noexcept { return il2cpp_->with_runtime_v2(il2cpp_->user, StopOnGame, this); }
     bool ReleaseHandles() noexcept {
-        if (!guides_.Release(il2cpp_) || !tasks_.Release(il2cpp_)) return false;
-        const CabbirdIl2CppGCHandleV1 handles[]{last_branch_, last_fragment_};
-        std::array<CabbirdIl2CppGCHandleV1, 2> owned{};
+        if (!guides_.Release(il2cpp_) || !tasks_.Release(il2cpp_) || !acceptance_.Release(il2cpp_)) return false;
+        const CabbirdIl2CppGCHandleV1 handles[]{last_branch_, last_fragment_, last_section_};
+        std::array<CabbirdIl2CppGCHandleV1, 3> owned{};
         std::size_t count{};
         for (auto handle : handles) if (handle) owned[count++] = handle;
         if (count && !Succeeded(il2cpp_->release_handles(il2cpp_->user, owned.data(), count))) return false;
-        last_branch_ = last_fragment_ = nullptr;
+        last_branch_ = last_fragment_ = last_section_ = nullptr;
         return true;
     }
 
@@ -108,7 +129,6 @@ public:
         Button(ui, text, "action.close-tutorial", "Close current tutorial", CloseTutorialOnce);
         ui->same_line(ui->user, 0, 6);
         Button(ui, text, "action.skip-guide", "Skip current guide", SkipGuideOnce);
-        DrawGuardStatus(ui, text);
         DrawError(ui, text);
     }
     void DrawTasks(const CabbirdUiServiceV1* ui, Localizer& text) {
@@ -121,6 +141,7 @@ public:
         Button(ui, text, "task.find", "Find tracked target", FindTask);
         ui->same_line(ui->user, 0, 6);
         Button(ui, text, "task.teleport", "Teleport to tracked target", TeleportTask);
+        DrawAcceptance(ui, text);
         {
             std::scoped_lock lock(view_mutex_);
             if (position_found_) {
@@ -129,7 +150,7 @@ public:
                 ui->text(ui->user, StringView(text.Format("task.position", "Target: {0}, {1}, {2}", args)));
             }
         }
-        DrawError(ui, text);
+        DrawError(ui, text, task_pending_.load() ? task_hint_.load() : nullptr);
     }
     void DrawRewards(const CabbirdUiServiceV1* ui, Localizer& text) {
         if (ui->button(ui->user, StringView(text.Text("reward.all", "Claim all eligible rewards")), 0, 0))
@@ -149,21 +170,22 @@ private:
     const CabbirdUnityPlayerServiceV1* player_{};
     const CabbirdUnityPlayerTeleportServiceV1* teleport_{};
     cabbird::plugins::native::Cache native_cache_;
+    tasks::TaskBooks books_;
     guides::Controls guides_;
     tasks::Actions tasks_;
+    tasks::SideQuestBatch acceptance_;
     Metadata methods_;
     std::map<std::string, const CabbirdIl2CppTypeV1*> enum_types_;
     std::map<std::pair<std::string, std::string>, int> enum_constants_;
     std::atomic<std::uint32_t> pending_{}, rewards_{};
-    std::atomic_bool bulk_{}, task_pending_{}, auto_skip_intent_{}, unlock_skip_intent_{},
-        guard_blocks_auto_{}, guard_blocks_unlock_{};
-    bool guide_pending_{}, guide_manual_{}, tutorial_manual_{}, wants_skip_{}, animation_attempted_{}, dialog_fallback_{}, guard_task_sensitive_{}, last_guard_logged_{};
-    ULONGLONG next_native_{}, next_guide_{}, next_guard_{}, bulk_started_{}, bulk_idle_{}, skip_once_until_{}, fragment_since_{}, branch_since_{}, last_recovery_{}, next_dialog_{};
+    std::atomic_bool bulk_{}, task_pending_{}, auto_skip_intent_{};
+    std::atomic<const char*> task_hint_{}; // String literals only, no game objects on the UI thread.
+    bool guide_pending_{}, guide_manual_{}, tutorial_manual_{}, wants_skip_{}, auto_skip_ready_{}, was_playing_{}, animation_attempted_{}, dialog_fallback_{};
+    ULONGLONG next_native_{}, next_guide_{}, bulk_started_{}, bulk_idle_{}, skip_once_until_{}, fragment_since_{}, section_ready_since_{}, story_ended_at_{}, branch_since_{}, last_recovery_{}, next_dialog_{};
     unsigned bulk_count_{};
-    int guard_task_id_{}, guard_node_id_{}, last_guard_task_{}, last_guard_node_{};
-    CabbirdIl2CppGCHandleV1 last_branch_{}, last_fragment_{};
+    CabbirdIl2CppGCHandleV1 last_branch_{}, last_fragment_{}, last_section_{};
     std::mutex view_mutex_;
-    std::string error_key_, guard_key_, last_log_;
+    std::string error_key_, last_log_;
     std::array<double, 3> position_{}, teleport_target_{};
     bool position_found_{}, teleport_pending_{};
     std::uint32_t previous_teleport_{};
@@ -173,24 +195,19 @@ private:
     void Button(const CabbirdUiServiceV1* ui, Localizer& text, const char* key, const char* english, Action action) {
         if (ui->button(ui->user, StringView(text.Text(key, english)), 0, 0)) pending_.fetch_or(action);
     }
-    void DrawError(const CabbirdUiServiceV1* ui, Localizer& text) {
+    void DrawError(const CabbirdUiServiceV1* ui, Localizer& text, const char* hint = nullptr) {
         std::string key;
         { std::scoped_lock lock(view_mutex_); key = error_key_; }
-        if (!key.empty()) ui->text(ui->user, StringView(text.Text(key, "Action unavailable; check the current game state")));
-    }
-    void DrawGuardStatus(const CabbirdUiServiceV1* ui, Localizer& text) {
-        std::string key;
-        { std::scoped_lock lock(view_mutex_); key = guard_key_; }
-        if (!key.empty()) {
-            const char* fallback = key == "guard.task-protected"
-                ? "Safe guard active: paused auto-skip for task/puzzle sync"
-                : "Safe guard active: paused auto-skip on protected story section";
-            ui->text(ui->user, StringView(text.Text(key, fallback)));
-        }
-    }
-    void SetGuardKey(std::string_view key) {
-        std::scoped_lock lock(view_mutex_);
-        if (guard_key_ != key) guard_key_ = key;
+        if (key.empty() && hint) key = hint;
+        if (key == "error.task-reward")
+            ui->text(ui->user, StringView(text.Text("error.task-reward", "Close the rewards or item display to continue.")));
+        else if (key == "error.task-book")
+            ui->text(ui->user, StringView(text.Text("error.task-book", "Close the open letter or book to continue.")));
+        else if (key == "error.task-tutorial")
+            ui->text(ui->user, StringView(text.Text("error.task-tutorial", "Use Close current tutorial before continuing the task.")));
+        else if (key == "error.task-submit")
+            ui->text(ui->user, StringView(text.Text("error.task-submit", "Finish or cancel the item submission before continuing.")));
+        else if (!key.empty()) ui->text(ui->user, StringView(text.Text(key, "Action unavailable; check the current game state")));
     }
     void Report(const char* key, std::string_view reason, bool user_action) noexcept {
         try {
@@ -457,6 +474,46 @@ private:
             Report("error.teleport", "Task teleport verification timed out", true);
         }
     }
+    void DrawAcceptance(const CabbirdUiServiceV1* ui, Localizer& text) {
+        using State = tasks::SideQuestBatch::State;
+        const auto state = acceptance_.Status();
+        if (state == State::Running) Button(ui, text, "task.stop-accept", "Stop accepting", StopTask);
+        else if (state != State::Stopping) Button(ui, text, "task.accept", "Accept all available side quests", AcceptSideQuests);
+        if (state == State::Idle) return;
+        const int accepted = acceptance_.Accepted();
+        const auto count = std::to_string(accepted);
+        const std::string_view args[]{count};
+        std::string message;
+        switch (state) {
+        case State::Done:
+            message = accepted ? text.Format("task.accept-done", "Accepted {0} side quests", args)
+                               : text.Text("task.accept-none", "No available side quests");
+            break;
+        case State::Running:
+            message = text.Format("task.accept-running", "Accepting side quests, {0} confirmed", args);
+            break;
+        case State::Stopping:
+            message = text.Format("task.accept-stopping", "Stopping after the pending reply ({0} confirmed)", args);
+            break;
+        case State::Stopped:
+            message = text.Format("task.accept-stopped", "Stopped after accepting {0} side quests", args);
+            break;
+        case State::Blocked:
+            message = text.Format("task.accept-blocked", "Try again when idle in the open world ({0} confirmed)", args);
+            break;
+        case State::Rejected:
+            message = text.Format("task.accept-rejected", "The game declined a request, stopped ({0} confirmed)", args);
+            break;
+        case State::Timeout:
+            message = text.Format("task.accept-timeout", "No confirmation, check the quest list ({0} confirmed)", args);
+            break;
+        case State::Failed:
+            message = text.Format("task.accept-failed", "Could not continue, check the quest list ({0} confirmed)", args);
+            break;
+        default: return;
+        }
+        ui->text(ui->user, StringView(message));
+    }
     void Claim(game::Values& values, std::uint32_t requested) {
         const auto result = rewards::Claims(values).Run(requested);
         const auto summary = "Story Tools rewards: requests=" + std::to_string(result.requests) +
@@ -466,127 +523,110 @@ private:
         if (result.unavailable || !result.errors.empty()) Report("error.rewards", "Some requested rewards could not be processed", true);
         else ClearError();
     }
-    void EvaluateSafeGuard(const Runtime& r, game::Values& values, ULONGLONG now, bool safe_guard) {
-        bool block_auto{};
-        bool block_unlock{};
-        std::string_view next_key;
-        if (safe_guard && ((options.load() & (AutoPick | SkipAnimation | SkipGuide)) || bulk_.load() ||
-                           auto_skip_intent_.load(std::memory_order_relaxed) ||
-                           unlock_skip_intent_.load(std::memory_order_relaxed))) {
-            bool playing{};
-            try {
-                Root manager(r, Manager(r));
-                playing = manager.get() && methods_.Value<bool>(r, manager.get(), "get_IsPlaying", "System.Boolean");
-            } catch (...) {
-                playing = false;
-            }
-            const bool check_guide_outside_story = (options.load() & SkipGuide) != 0;
-            if (!playing && !check_guide_outside_story) {
-                guard_task_sensitive_ = false;
-                last_guard_logged_ = false;
-                next_guard_ = 0;
-                guard_task_id_ = guard_node_id_ = last_guard_task_ = last_guard_node_ = 0;
-            } else {
-                bool story_protected{};
-                if (playing) {
-                    try {
-                        Root page(r, Page(r));
-                        if (page.get() && Flag(r, page.get(), "m_ExternalForbidSkip")) story_protected = true;
-                    } catch (...) {}
-
-                    try {
-                        Root manager(r, Manager(r));
-                        Root section(r, manager.get()
-                            ? Call(r, manager.get(), "get_Section", "Lens.Gameplay.Story.StorySection")
-                            : nullptr);
-                        if (section.get()) {
-                            try {
-                                if (methods_.Value<bool>(r, section.get(), "get_isBlockAutoNext", "System.Boolean")) {
-                                    story_protected = true;
-                                }
-                            } catch (...) {}
-                            try {
-                                if (Flag(r, section.get(), "m_IsPaused")) story_protected = true;
-                            } catch (...) {}
-                            try {
-                                Root fragment(r, methods_.Field<Object*>(r, section.get(), "m_CurrentFragment", "Lens.Gameplay.Story.StoryFragment"));
-                                if (fragment.get()) {
-                                    try {
-                                        if (Flag(r, fragment.get(), "config_IsSkipBreak")) story_protected = true;
-                                    } catch (...) {}
-                                    try {
-                                        if (Flag(r, fragment.get(), "m_IsReadyToEndInterrupted")) story_protected = true;
-                                    } catch (...) {}
-                                }
-                            } catch (...) {}
-                        }
-                    } catch (...) {}
-                }
-
-                if (now >= next_guard_) {
-                    next_guard_ = now + 250;
-                    int task_id{}, node_id{};
-                    try {
-                        guard_task_sensitive_ = tasks_.IsSensitiveTransitionNode(values, task_id, node_id);
-                    } catch (...) {
-                        guard_task_sensitive_ = false;
-                    }
-                    if (guard_task_sensitive_) {
-                        guard_task_id_ = task_id;
-                        guard_node_id_ = node_id;
-                    } else {
-                        last_guard_logged_ = false;
-                        guard_task_id_ = guard_node_id_ = last_guard_task_ = last_guard_node_ = 0;
-                    }
-                }
-                if (story_protected || guard_task_sensitive_) {
-                    if (bulk_.exchange(false)) {
-                        Report("error.action", "Bulk skip paused to protect critical story/task transition", false);
-                    }
-                    dialog_fallback_ = false;
-                    block_auto = true;
-                    block_unlock = true;
-                    next_key = guard_task_sensitive_ ? "guard.task-protected" : "guard.story-protected";
-                    if (guard_task_sensitive_ &&
-                        (!last_guard_logged_ || guard_task_id_ != last_guard_task_ || guard_node_id_ != last_guard_node_)) {
-                        last_guard_logged_ = true;
-                        last_guard_task_ = guard_task_id_;
-                        last_guard_node_ = guard_node_id_;
-                        try {
-                            const auto line = (guard_task_id_ == 0 && guard_node_id_ == 0)
-                                ? std::string("Story Tools: Safe guard active on dungeon scene")
-                                : std::string("Story Tools: Safe guard active on sensitive transition task=") +
-                                      std::to_string(guard_task_id_) + " node=" + std::to_string(guard_node_id_);
-                            core_->log(core_->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(line));
-                        } catch (...) {}
-                    }
-                }
-            }
-        } else {
-            guard_task_sensitive_ = false;
-            last_guard_logged_ = false;
-            next_guard_ = 0;
-            guard_task_id_ = guard_node_id_ = last_guard_task_ = last_guard_node_ = 0;
+    // Wait for a playing story section to finish initializing and avoid firing
+    // duplicate skips while the manager or fragment is already tearing down.
+    bool CheckAutoSkipReady(const Runtime& r, ULONGLONG now) {
+        Object* raw_manager{};
+        try { raw_manager = Manager(r); } catch (...) { return true; }
+        Root manager(r, raw_manager);
+        bool playing{};
+        try {
+            playing = manager.get() && methods_.Value<bool>(r, manager.get(), "get_IsPlaying", "System.Boolean");
+        } catch (...) {
+            return true;
         }
-        guard_blocks_auto_.store(block_auto, std::memory_order_release);
-        guard_blocks_unlock_.store(block_unlock, std::memory_order_release);
-        SetGuardKey(next_key);
+        if (!playing) {
+            ReplaceRoot(r, last_section_, nullptr);
+            section_ready_since_ = 0;
+            if (was_playing_) {
+                was_playing_ = false;
+                story_ended_at_ = now;
+            }
+            return !story_ended_at_ || now - story_ended_at_ >= 500;
+        }
+        was_playing_ = true;
+        story_ended_at_ = 0;
+        try {
+            const auto [state, state_type] = EnumMethod(r, manager.get(), "get_CurrentState");
+            if (state != Constant(r, state_type, "PlaySectionStart")) {
+                section_ready_since_ = 0;
+                return false;
+            }
+        } catch (...) {}
+        Object* raw_section{};
+        try { raw_section = Call(r, manager.get(), "get_Section", "Lens.Gameplay.Story.StorySection"); }
+        catch (...) { return true; }
+        Root section(r, raw_section);
+        if (!section.get()) {
+            section_ready_since_ = 0;
+            return false;
+        }
+        try {
+            if (!Flag(r, section.get(), "m_IsInitFinished")) {
+                section_ready_since_ = 0;
+                return false;
+            }
+        } catch (...) {}
+        try {
+            if (Flag(r, section.get(), "m_IsDestroy")) {
+                section_ready_since_ = 0;
+                return false;
+            }
+        } catch (...) {}
+        try {
+            if (Flag(r, section.get(), "m_IsPaused")) {
+                section_ready_since_ = 0;
+                return false;
+            }
+        } catch (...) {}
+        auto* previous = last_section_ ? r.Functions().il2cpp_gchandle_get_target(last_section_) : nullptr;
+        if (previous != section.get() || section_ready_since_ == 0) {
+            ReplaceRoot(r, last_section_, section.get());
+            section_ready_since_ = now;
+        }
+        if (now - section_ready_since_ < 250) return false;
+        try {
+            Root fragment(r, methods_.Field<Object*>(r, section.get(), "m_CurrentFragment", "Lens.Gameplay.Story.StoryFragment"));
+            if (fragment.get()) {
+                try { if (Flag(r, fragment.get(), "m_IsDestroy")) return false; } catch (...) {}
+                try { if (Flag(r, fragment.get(), "IsEnding")) return false; } catch (...) {}
+                try {
+                    const auto [fragment_state, fragment_type] = EnumField(r, fragment.get(), "m_fragmentState");
+                    if (fragment_state == Constant(r, fragment_type, "kIdle") ||
+                        fragment_state == Constant(r, fragment_type, "kDone")) {
+                        return false;
+                    }
+                } catch (...) {}
+                try {
+                    const auto [kind, type] = EnumMethod(r, fragment.get(), "get_FragmentType");
+                    if (kind == Constant(r, type, "kBranch")) return false;
+                } catch (...) {}
+            }
+        } catch (...) {}
+        return true;
     }
 
     void Step(const Runtime& r, cabbird::plugins::native::Runtime& native) {
         game::Values values(native);
         const auto now = GetTickCount64();
-        const auto commands = pending_.exchange(0);
+        auto commands = pending_.exchange(0);
         const auto reward_requests = rewards_.exchange(0);
         const auto selected = options.load();
-        const bool safe_guard = (selected & SafeGuard) != 0;
         if (commands || reward_requests) ClearError();
         if (commands & SkipCurrent) skip_once_until_ = now + 2000;
         if (commands & StartBulk) { bulk_ = true; bulk_started_ = now; bulk_idle_ = 0; bulk_count_ = 0; }
         if (commands & StopBulk) bulk_ = false;
-        EvaluateSafeGuard(r, values, now, safe_guard);
-        const bool guarded = guard_blocks_auto_.load(std::memory_order_relaxed);
-        if (dialog_fallback_ && !guarded && now >= next_dialog_) {
+        auto_skip_ready_ = false;
+        if (auto_skip_intent_.load(std::memory_order_relaxed) || bulk_.load()) {
+            try { auto_skip_ready_ = CheckAutoSkipReady(r, now); }
+            catch (...) { auto_skip_ready_ = true; }
+        } else {
+            ReplaceRoot(r, last_section_, nullptr);
+            section_ready_since_ = 0;
+            was_playing_ = false;
+            story_ended_at_ = 0;
+        }
+        if (dialog_fallback_ && now >= next_dialog_) {
             dialog_fallback_ = false;
             try {
                 if (AdvanceDialogue(r)) { skip_once_until_ = 0; next_dialog_ = now + 450; }
@@ -596,12 +636,12 @@ private:
             try { if (commands & Unstuck) Recover(r, values); else Masks(r, values); }
             catch (const std::exception& error) { Report("error.action", error.what(), true); }
         }
-        if (!guarded && ((selected & AutoPick) || bulk_.load())) {
+        if ((selected & AutoPick) || bulk_.load()) {
             try { PickBranch(r, now); }
             catch (const std::exception& error) { Report("error.branch", error.what(), false); }
         }
         bool animation{};
-        if (!guarded && (selected & SkipAnimation)) {
+        if (selected & SkipAnimation) {
             try { animation = Animation(r, now); }
             catch (const std::exception& error) { Report("error.animation", error.what(), false); }
         }
@@ -618,11 +658,24 @@ private:
             skip_once_until_ = 0;
             Report("error.action", "Current story could not be skipped", true);
         }
-        wants_skip_ = animation || (!guarded && bulk_.load()) || skip_once_until_ != 0;
+        wants_skip_ = animation || skip_once_until_ != 0;
         CheckTeleport(now);
+        if ((commands & AcceptSideQuests) || tasks::SideQuestBatch::Busy(acceptance_.Status())) {
+            const bool interrupt = tasks_.Pending() || teleport_pending_ || bulk_.load() || reward_requests ||
+                (commands & (StopTask | AdvanceTask | RescueTask | TeleportTask | SkipCurrent | Unstuck |
+                             Dismiss | CloseTutorialOnce | SkipGuideOnce));
+            try {
+                acceptance_.Tick(values, cabbird::plugins::ReadPlayer(player_), now,
+                                 (commands & AcceptSideQuests) != 0, interrupt);
+            } catch (const std::exception& error) {
+                acceptance_.Reset(native, tasks::SideQuestBatch::State::Failed);
+                Report("error.action", error.what(), false);
+            }
+        }
         const bool action = commands & (AdvanceTask | StopTask | RescueTask | FindTask | TeleportTask | CloseTutorialOnce | SkipGuideOnce);
+        const bool skip_books = auto_skip_intent_.load(std::memory_order_relaxed) || bulk_.load();
         const bool work = action || reward_requests || tutorial_manual_ || guide_pending_ || task_pending_.load() ||
-            (selected & (CloseTutorial | SkipGuide)) || bulk_.load();
+            (selected & (CloseTutorial | SkipGuide)) || skip_books || books_.Watching(now);
         if (!work || (!action && !reward_requests && now < next_native_)) return;
         next_native_ = now + 200;
         const bool report_action = action || reward_requests || task_pending_.load() || guide_manual_ || tutorial_manual_;
@@ -630,11 +683,39 @@ private:
             if (commands & SkipGuideOnce) guide_manual_ = true;
             if (commands & CloseTutorialOnce) tutorial_manual_ = true;
             if (guide_pending_ && !(selected & SkipGuide) && !guide_manual_) { guides_.StopGuide(native); guide_pending_ = false; }
-            if (commands & StopTask) { tasks_.Stop(native); task_pending_ = false; }
+            if (commands & StopTask) {
+                tasks_.Stop(native);
+                books_.Reset();
+                task_pending_ = false;
+                task_hint_ = nullptr;
+                commands &= ~AdvanceTask;
+            }
             const auto player = cabbird::plugins::ReadPlayer(player_);
+            constexpr auto world_actions = AdvanceTask | RescueTask | TeleportTask;
+            const bool requested = (commands & world_actions) || tasks_.Pending();
+            const bool may_close = !(commands & (StopTask | StopBulk)) &&
+                ((commands & AdvanceTask) || skip_books || books_.Watching(now));
+            if (requested || may_close) {
+                const auto* blocker = TaskPageBlocker(values, !requested);
+                if (!blocker) books_.PageClosed();
+                bool closed = false;
+                if (blocker && std::string_view(blocker) == "error.task-book" && may_close &&
+                    cabbird::plugins::PlayerValid(player) && (!tasks_.Pending() || tasks_.Owns(player))) {
+                    try {
+                        closed = books_.Close(values, player.generation, now, (commands & AdvanceTask) != 0, skip_books);
+                    } catch (const std::exception& error) { Report(blocker, error.what(), false); }
+                }
+                task_hint_ = closed ? nullptr : blocker;
+                if (blocker && (commands & world_actions)) {
+                    commands &= ~world_actions;
+                    if (!closed) Report(blocker, blocker, true);
+                }
+                if (closed && bulk_.load()) bulk_idle_ = 0;
+            }
             if (commands & AdvanceTask) {
                 Require(cabbird::plugins::PlayerValid(player), "Player is unavailable for task advancement");
-                tasks_.Start(values, teleport_, player, now, safe_guard); task_pending_ = tasks_.Pending();
+                tasks_.Start(values, teleport_, player, now);
+                task_pending_ = tasks_.Pending();
             }
             if (commands & RescueTask) {
                 std::vector<std::string> warnings;
@@ -643,21 +724,29 @@ private:
             }
             if (commands & (FindTask | TeleportTask)) FindPosition(values, (commands & TeleportTask) != 0);
             if (reward_requests) Claim(values, reward_requests);
-            if (tasks_.Pending()) { tasks_.Tick(values, teleport_, player.generation, now); task_pending_ = tasks_.Pending(); }
+            if (tasks_.Pending()) {
+                const auto task = tasks_.PendingId();
+                tasks_.Tick(values, teleport_, player.generation, now);
+                // The page can open after the task counter has already advanced.
+                books_.Watch(task, player.generation, now);
+                task_pending_ = tasks_.Pending();
+            }
             if ((selected & CloseTutorial) || bulk_.load() || tutorial_manual_) {
                 const auto tutorial = guides_.Tutorial(values);
                 if (tutorial != guides::Controls::Closing) tutorial_manual_ = false;
                 if (bulk_.load() && tutorial != guides::Controls::None) { bulk_idle_ = 0; if (tutorial == guides::Controls::Closed) ++bulk_count_; }
             }
             if (guide_pending_) guide_pending_ = guides_.Poll(values, now);
-            else if ((commands & SkipGuideOnce) || (!guarded && (selected & SkipGuide) && now >= next_guide_)) {
+            else if ((commands & SkipGuideOnce) || ((selected & SkipGuide) && now >= next_guide_)) {
                 next_guide_ = now + 1000; guide_pending_ = guides_.Start(values, now);
             }
             if (!guide_pending_) guide_manual_ = false;
         } catch (const std::exception& error) {
+            const auto* blocker = task_pending_.load() && !tasks_.Pending() ? task_hint_.load() : nullptr;
+            if (task_pending_.load() && !tasks_.Pending()) books_.Reset();
             task_pending_ = tasks_.Pending();
             guides_.StopGuide(native); guide_pending_ = guide_manual_ = tutorial_manual_ = false;
-            Report("error.action", error.what(), report_action);
+            Report(blocker ? blocker : "error.action", error.what(), report_action);
         }
     }
 
@@ -677,18 +766,18 @@ private:
         try {
             auto& self = *static_cast<Extension*>(raw);
             self.options = 0; self.pending_ = 0; self.rewards_ = 0;
-            self.auto_skip_intent_ = false; self.unlock_skip_intent_ = false;
-            self.guard_blocks_auto_ = false; self.guard_blocks_unlock_ = false;
-            self.guard_task_sensitive_ = false; self.last_guard_logged_ = false; self.SetGuardKey({});
-            self.guard_task_id_ = self.guard_node_id_ = self.last_guard_task_ = self.last_guard_node_ = 0;
-            self.next_guard_ = 0;
+            self.auto_skip_intent_ = false;
             self.bulk_ = false; self.task_pending_ = false; self.wants_skip_ = false;
+            self.books_.Reset(); self.task_hint_ = nullptr;
+            self.auto_skip_ready_ = false; self.was_playing_ = false;
+            self.section_ready_since_ = 0; self.story_ended_at_ = 0;
             self.guide_pending_ = self.guide_manual_ = self.tutorial_manual_ = false;
             cabbird::plugins::native::Runtime native(*api, &self.native_cache_);
             const auto r = native.View();
-            self.guides_.Stop(native); self.tasks_.Stop(native);
+            self.guides_.Stop(native); self.tasks_.Stop(native); self.acceptance_.Reset(native);
             self.ReplaceRoot(r, self.last_branch_, nullptr);
             self.ReplaceRoot(r, self.last_fragment_, nullptr);
+            self.ReplaceRoot(r, self.last_section_, nullptr);
             return Ok();
         } catch (const std::exception& error) {
             static_cast<Extension*>(raw)->Report("error.runtime", error.what(), false);

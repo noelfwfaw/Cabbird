@@ -2375,8 +2375,8 @@ void DrawNearby(Context& c, const Json& snap) {
             Cell(c, Display(c, name));
             Cell(c, Fixed(Num(row, "dist"), 0) + "m");
             Cell(c, row.contains("dex") && row["dex"].is_number() ? std::to_string(row["dex"].get<int>()) : "?");
-            const double total = Num(row, "totalHp");
-            Cell(c, total > 0 ? Fixed(100.0 * Num(row, "hp") / total, 0) + "%" : "-");
+            const auto hp = row.find("hpPercent");
+            Cell(c, hp != row.end() && hp->is_number() ? Fixed(hp->get<double>(), 0) + "%" : "-");
             std::string flags;
             if (Flag(row, "boss")) flags += c.w.Text("near.boss", "Boss") + " ";
             if (!Flag(row, "catchable")) flags += c.w.Text("near.not_catchable", "Not catchable");

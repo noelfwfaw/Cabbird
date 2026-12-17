@@ -1,5 +1,9 @@
 # Built-in package declarations. cabbird_add_plugin owns staging and installation.
 
+set(CABBIRD_PLUGIN_ROOT "${CMAKE_CURRENT_BINARY_DIR}/package")
+include("${CMAKE_CURRENT_LIST_DIR}/RemoveRetiredPluginPackages.cmake")
+unset(CABBIRD_PLUGIN_ROOT)
+
 if(CABBIRD_BUILD_BUILTIN_PLUGINS)
 cabbird_add_plugin(RouteCapture
     SOURCES plugins/RouteCapture/plugin.cpp
@@ -96,22 +100,17 @@ set_property(TARGET HomeKiboPlanner PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
 cabbird_add_plugin(HomeAutomation
     SOURCES plugins/HomeAutomation/plugin.cpp
     MANIFEST plugins/HomeAutomation/manifest.json
-    PACKAGE_NAME HomeAutomation)
+    PACKAGE_NAME HomeAutomation
+    SHARED_ASSET plugins/shared/assets/names.json)
 target_link_libraries(HomeAutomation PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(HomeAutomation PRIVATE /utf-8)
+
 cabbird_add_plugin(HomeAutomationV2
     SOURCES plugins/HomeAutomationV2/plugin.cpp
     MANIFEST plugins/HomeAutomationV2/manifest.json
     PACKAGE_NAME HomeAutomationV2)
 target_link_libraries(HomeAutomationV2 PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(HomeAutomationV2 PRIVATE /utf-8)
-
-cabbird_add_plugin(DormOutfit
-    SOURCES plugins/DormOutfit/plugin.cpp
-    MANIFEST plugins/DormOutfit/manifest.json
-    PACKAGE_NAME DormOutfit)
-target_link_libraries(DormOutfit PRIVATE nlohmann_json::nlohmann_json)
-target_compile_options(DormOutfit PRIVATE /utf-8)
 
 cabbird_add_plugin(SpecialDormOutfit
     SOURCES plugins/SpecialDormOutfit/plugin.cpp
@@ -131,21 +130,18 @@ cabbird_add_plugin(AutoShop
     PACKAGE_NAME AutoShop)
 target_link_libraries(AutoShop PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(EasyRotation
+    SOURCES plugins/EasyRotation/plugin.cpp
+    MANIFEST plugins/EasyRotation/manifest.json
+    PACKAGE_NAME EasyRotation)
+target_link_libraries(EasyRotation PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(CombatTools
     SOURCES plugins/CombatTools/plugin.cpp
     MANIFEST plugins/CombatTools/manifest.json
     PACKAGE_NAME CombatTools)
 target_link_libraries(CombatTools PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(CombatTools PRIVATE /utf-8)
-
-cabbird_add_plugin(AppearanceTools
-    SOURCES plugins/AppearanceTools/plugin.cpp plugins/AppearanceTools/runtime.cpp
-        plugins/AppearanceTools/world.cpp plugins/AppearanceTools/world_dorm.cpp
-        plugins/AppearanceTools/world_wardrobe.cpp
-    MANIFEST plugins/AppearanceTools/manifest.json
-    PACKAGE_NAME AppearanceTools)
-target_link_libraries(AppearanceTools PRIVATE nlohmann_json::nlohmann_json)
-target_compile_options(AppearanceTools PRIVATE /utf-8)
 
 cabbird_add_plugin(ExplorationTools
     SOURCES plugins/ExplorationTools/plugin.cpp
@@ -300,7 +296,14 @@ set_property(TARGET RarityScan PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
 cabbird_add_plugin(Collectibles
     SOURCES plugins/Collectibles/plugin.cpp
     MANIFEST plugins/Collectibles/manifest.json
-    PACKAGE_NAME Collectibles)
+    PACKAGE_NAME Collectibles
+    SHARED_ASSET plugins/shared/assets/names.json)
+set(collectibles_manifest "${CMAKE_CURRENT_SOURCE_DIR}/plugins/Collectibles/manifest.json")
+file(READ "${collectibles_manifest}" collectibles_manifest_json)
+string(JSON collectibles_version GET "${collectibles_manifest_json}" version)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${collectibles_manifest}")
+target_compile_definitions(Collectibles PRIVATE
+    "CABBIRD_COLLECTIBLES_VERSION=\"${collectibles_version}\"")
 target_link_libraries(Collectibles PRIVATE nlohmann_json::nlohmann_json)
 
 cabbird_add_plugin(KiboRelease
@@ -382,6 +385,13 @@ cabbird_add_plugin(KeepOneHp
     PACKAGE_NAME KeepOneHp)
 target_link_libraries(KeepOneHp PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(KiboOrganize
+    SOURCES plugins/KiboOrganize/plugin.cpp
+    MANIFEST plugins/KiboOrganize/manifest.json
+    PACKAGE_NAME KiboOrganize)
+target_link_libraries(KiboOrganize PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(KiboOrganize PRIVATE /utf-8)
+
 if(MSVC AND CABBIRD_ENABLE_PLUGIN_PCH)
     # Shared precompiled header for in-tree builtin plugins (omitting <windows.h>
     # so plugins keep full control over Win32 header inclusion order).
@@ -457,6 +467,12 @@ endif()
 # Each preview build refreshes the same package inventory as the release.
 get_property(CABBIRD_BUILTIN_PLUGIN_TARGETS GLOBAL PROPERTY CABBIRD_RELEASE_PLUGIN_TARGETS)
 if(TARGET cabbird_platform_preview)
+    add_custom_target(cabbird_preview_retired_packages
+        COMMAND "${CMAKE_COMMAND}"
+            "-DCABBIRD_PLUGIN_ROOT=$<TARGET_FILE_DIR:cabbird_platform_preview>/Cabbird/plugins"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RemoveRetiredPluginPackages.cmake"
+        VERBATIM)
+    add_dependencies(cabbird_platform_preview cabbird_preview_retired_packages)
     foreach(cabbird_plugin_target IN LISTS CABBIRD_BUILTIN_PLUGIN_TARGETS)
         get_target_property(cabbird_package_name ${cabbird_plugin_target} CABBIRD_PACKAGE_NAME)
         get_target_property(cabbird_manifest ${cabbird_plugin_target} CABBIRD_PACKAGE_MANIFEST)

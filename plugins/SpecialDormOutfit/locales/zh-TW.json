@@ -21,6 +21,7 @@
     "opacity.underwear": "內褲不透明度",
     "opacity.stockings": "絲襪不透明度",
     "troubleshooting.title": "疑難排解",
-    "troubleshooting.help": "如發現建模有扭曲、異常等問題，請先嘗試關閉 DormOutfit，如仍有異常或出現未知報錯，請於 Cabbird DC 群組聯繫 DC/@1yuz3._，並附上啟動器所在資料夾下的 Cabbird\\logs\\cabbird-runtime.jsonl"
+    "troubleshooting.help": "如發現建模有扭曲、異常等問題，請先停用對應造型，請於 Cabbird DC 群組聯繫 DC/@1yuz3._，並附上啟動器所在資料夾下的 Cabbird\\logs\\cabbird-runtime.jsonl",
+    "outfit.requires-owned": "請先在遊戲宿舍中確認擁有該造型"
   }
 }

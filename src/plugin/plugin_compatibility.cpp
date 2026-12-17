@@ -1,4 +1,5 @@
 #include "cabbird/plugin_compatibility.hpp"
+#include "cabbird/plugin_load_policy.hpp"
 
 #include <algorithm>
 #include <string_view>
@@ -157,6 +158,12 @@ PluginCompatibilityResult EvaluatePluginCompatibility(
     const PluginManifest& manifest, const PluginCompatibilityContext& context) {
     PluginCompatibilityResult result;
     if (!ValidateContext(context, result)) return result;
+
+    const auto policy_error = PluginLoadPolicyError(manifest.id, manifest.version.ToString());
+    if (!policy_error.empty()) {
+        AddIssue(result, PluginCompatibilityIssueCode::HostPolicyDenied, true,
+            "/version", manifest.id, policy_error, manifest.version.ToString());
+    }
 
     if (context.api_major != manifest.api.major) {
         AddIssue(

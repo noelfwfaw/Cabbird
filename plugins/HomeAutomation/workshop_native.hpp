@@ -9,6 +9,7 @@
 // - Goods: the goods page of the workbench and the studio. Outputs of the goods item type are goods; boards,
 //   ingots and flours on that page are raw materials and are left out. ReqNormalProductStart orders them.
 // Cooking and goods orders go out one at a time and count as taken once a material drops or a queue grows.
+#include "cabbird/plugin_support/home_names.hpp"
 #include "mill_native.hpp"
 
 #include <algorithm>
@@ -145,7 +146,18 @@ inline std::vector<Object*> PageList(Runtime& r, Object* module, std::int32_t bu
 
 class Hatchery {
 public:
-    void Reset() { pending_.reset(); refused_.clear(); collecting_.clear(); }
+    void Reset() {
+        pending_.reset();
+        refused_.clear();
+        observedQueued_.clear();
+        cancelled_.clear();
+        collecting_.clear();
+        baselinePending_ = false;
+    }
+    void Begin() {
+        Reset();
+        baselinePending_ = true;
+    }
 
     std::vector<Stake> Stakes(Runtime& r) {
         std::vector<Stake> result;
@@ -172,7 +184,7 @@ public:
     }
 
     struct TickResult {
-        int sent{}, collected{};
+        int sent{}, collected{}, cancelled{};
         int skipped{};      // wanted eggs whose catch card the bag lacks
         int missingCard{};  // one such card, 0 for none
         std::string cardError;  // why catch cards could not be read; eggs then go out without the card check
@@ -198,21 +210,38 @@ public:
                     ++collected;
                 }
         }
-        // No stake: the home is not loaded yet, so the bag is not read for cards either.
-        if (kinds.empty() || stakes.empty()) return {sent, collected};
+        TickResult result{sent, collected};
+        if (kinds.empty() || stakes.empty()) return result;
         // Hatching uses the egg's catch card. With none left the game refuses the egg with a message, and
         // every following egg would show it again, so eggs whose card is used up are skipped. The bag is
         // read again every check, so they go out once the player adds cards.
-        TickResult result{sent, collected};
         std::vector<Egg> eggs;
-        Object* bag{};
         try {
             eggs = Eggs(r, &result.cardError);
-            bag = Bag(r);
         } catch (...) {
             // Collect requests already went out: report them, and the next check reads the eggs again.
             if (!collected) throw;
-            return {sent, collected};
+            return result;
+        }
+        if (baselinePending_) {
+            for (const auto& egg : eggs)
+                if (egg.stake != 0) observedQueued_.insert(egg.guid);
+            baselinePending_ = false;
+        } else {
+            for (const auto& egg : eggs) {
+                if (egg.stake != 0) observedQueued_.insert(egg.guid);
+                else if (observedQueued_.erase(egg.guid) != 0) {
+                    cancelled_.insert(egg.guid);
+                    ++result.cancelled;
+                }
+            }
+        }
+        Object* bag{};
+        try {
+            bag = Bag(r);
+        } catch (...) {
+            if (!collected) throw;
+            return result;
         }
         std::map<int, int> cards;
         // TDPetEgg has no card count, and the hatch page shows 1 card per egg, so one in the bag is enough.
@@ -224,19 +253,20 @@ public:
             return it->second > 0;
         };
         const auto wanted = [&](const Egg& egg) {
-            return egg.free && !refused_.contains(egg.guid) && std::find(kinds.begin(), kinds.end(), egg.kind) != kinds.end();
+            return egg.free && !refused_.contains(egg.guid) && !cancelled_.contains(egg.guid) &&
+                std::find(kinds.begin(), kinds.end(), egg.kind) != kinds.end();
         };
         for (const auto& egg : eggs) {
             if (!wanted(egg) || stocked(egg.card)) continue;
             ++result.skipped;
             if (!result.missingCard) result.missingCard = egg.card;
         }
-        // One egg at a time, sent once the last one shows on its stake (in the egg list or the stake queue;
-        // the egg list syncs first). An egg still not on the stake after confirmWait was refused.
+        // Confirm the pending request only when this exact egg GUID appears on its target stake.
+        // If it is still absent after confirmWait, treat the request as refused.
         if (pending_) {
-            const auto stake = std::find_if(stakes.begin(), stakes.end(), [&](const Building& b) { return b.guid == pending_->stake; });
-            const bool queued = (stake != stakes.end() && static_cast<int>(QueueItems(r, stake->data).size()) > pending_->queued) ||
-                std::any_of(eggs.begin(), eggs.end(), [&](const Egg& e) { return e.guid == pending_->egg && e.stake == pending_->stake; });
+            const bool queued = std::any_of(eggs.begin(), eggs.end(), [&](const Egg& e) {
+                return e.guid == pending_->egg && e.stake == pending_->stake;
+            });
             if (queued) pending_.reset();
             else if (Seconds(pending_->sent) < confirmWait) return result;
             else {
@@ -267,7 +297,7 @@ public:
             auto guid = chosen->guid;
             r.Invoke(r.Method("Azur.Gameplay.PlayerModule.PetManager", "ReqHatchPetEgg", "System.Void",
                 {"System.UInt32", "System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback"}), manager, {&building, &guid, nullptr});
-            pending_ = Pending{guid, stake.guid, queued, Clock::now()};
+            pending_ = Pending{guid, stake.guid, Clock::now()};
             ++result.sent;
             break;
         }
@@ -285,7 +315,6 @@ private:
     };
     struct Pending {
         std::uint32_t egg{}, stake{};
-        int queued{};  // the stake's queue length when the egg was sent
         Clock::time_point sent;
     };
     static double Seconds(Clock::time_point since) { return std::chrono::duration<double>(Clock::now() - since).count(); }
@@ -356,6 +385,8 @@ private:
 
     std::optional<Pending> pending_;
     std::set<std::uint32_t> refused_;
+    std::set<std::uint32_t> observedQueued_, cancelled_;
+    bool baselinePending_{};
     std::map<std::uint64_t, Clock::time_point> collecting_;
 };
 

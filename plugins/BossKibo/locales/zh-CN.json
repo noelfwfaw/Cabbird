@@ -179,6 +179,7 @@
     "lua.message_151": "目标实体已变化，重新搜寻",
     "lua.message_153": "BOSS 不可捕捉，开始打残",
     "lua.message_154": "BOSS 需打残，已跳过",
+    "status.hp_unavailable": "无法确认目标血量，已跳过打残",
     "lua.message_156": "已记录特殊个体",
     "automation.return_to_game": "关闭管理界面并切回游戏以继续",
     "automation.schedule_failed": "无法调度自动化任务",

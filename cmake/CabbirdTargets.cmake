@@ -112,6 +112,8 @@ target_compile_options(cabbird_core PRIVATE
 target_link_libraries(cabbird_core PUBLIC d3d11 dxgi dxguid cabbird_imgui cabbird_ui minhook)
 
 add_library(cabbird_plugin STATIC
+    src/plugin/semver.cpp
+    src/plugin/plugin_load_policy.cpp
     src/plugin/plugin_manual_map.cpp
     src/plugin/plugin_scope.cpp
     src/plugin/plugin_host.cpp
@@ -164,7 +166,6 @@ set(CABBIRD_PORTED_SOURCES
       src/game/unity/unity_build_profile.cpp
       src/game/unity/unity_metadata.cpp
       src/game/unity/unity_method_hook.cpp
-    src/plugin/semver.cpp
     src/plugin/plugin_package.cpp
     src/repository/artifact_crypto.cpp
     src/repository/artifact_bundle.cpp

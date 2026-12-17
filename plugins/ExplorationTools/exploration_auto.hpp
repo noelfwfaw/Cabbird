@@ -1,9 +1,11 @@
 #pragma once
+#include "exploration_popups.hpp"
 #include "exploration_report.hpp"
 #include "cabbird/plugin_support/native_aura.hpp"
 #include "cabbird/plugin_support/native_reply.hpp"
 #include "cabbird/sdk/services/player_motion.h"
 #include <functional>
+#include <map>
 
 namespace exploration {
 struct AutomaticOptions {
@@ -19,6 +21,7 @@ public:
               cabbird::plugins::native_aura::Compatibility aura, std::vector<int> tips, std::uint32_t message) {
         text_ = &text; tips_ = std::move(tips); stateMessage_ = message; aura_.Configure(aura);
         using namespace cabbird::plugins::automation;
+        popupPages_.Bind(cabbird::plugins::Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID));
         player_ = cabbird::plugins::Query<CabbirdUnityPlayerServiceV1>(host, CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
         teleport_ = cabbird::plugins::Query<CabbirdUnityPlayerTeleportServiceV1>(host, CABBIRD_UNITY_PLAYER_TELEPORT_SERVICE_V1_ID);
         motion_ = cabbird::plugins::Query<CabbirdUnityPlayerMotionServiceV1>(host, CABBIRD_UNITY_PLAYER_MOTION_SERVICE_V1_ID);
@@ -26,6 +29,12 @@ public:
             "Exploration movement services are unavailable");
     }
     bool Running() const noexcept { return running_; }
+    std::string_view TipName() const noexcept { return tipName_; }
+    bool WaitingForTip() const noexcept { return !tipName_.empty(); }
+    std::string_view TargetKind() const noexcept {
+        if (!current_ || current_->target.kind.empty()) return "unknown";
+        return current_->target.kind;
+    }
     // The host skips Tick while the scene is unreadable: freeze the timers so the target is not timed out meanwhile
     void Suspend() noexcept { if (running_) Pause(GetTickCount64()); }
     bool Busy() const noexcept { return running_ || hold_.id || attackPending_; }
@@ -35,8 +44,18 @@ public:
     int Phase() const noexcept { return phase_; }
     int Done() const noexcept { return done_; }
     int Skipped() const noexcept { return skipped_; }
+    int ManualSkipped() const noexcept { return manualSkipped_; }
     int Total() const noexcept { return static_cast<int>(route_.size()); }
     int TargetId() const noexcept { return current_ ? current_->target.id : 0; }
+    std::string TipContext() const {
+        auto result = std::string(TargetKind()) + " " + std::to_string(TargetId());
+        if (current_ && !current_->target.name.empty()) result += " (" + current_->target.name + ")";
+        for (const auto& unit : units_) {
+            result += ", playable " + std::to_string(unit.id) + " worldmap " + std::to_string(unit.worldmap);
+            if (submittedClaims_.contains(unit.id)) result += " claim submitted";
+        }
+        return result;
+    }
     std::string_view Error() const noexcept { return error_; }
     void Start(Access& a, Targets& targets, AutomaticOptions options) {
         Stop(a);
@@ -45,7 +64,7 @@ public:
         options_ = options; options_.delay = std::clamp(options.delay, 0.35f, 6.f);
         if (options.waypointsOnly) { options_.waypoints = true; options_.books = options_.claim = false; }
         route_.clear(); seen_.clear(); units_.clear(); books_.clear(); skippedGames_.clear(); index_ = 0;
-        done_ = skipped_ = phase_ = attempts_ = retries_ = emptyScans_ = 0;
+        done_ = skipped_ = manualSkipped_ = phase_ = attempts_ = retries_ = emptyScans_ = incompleteScans_ = 0;
         state_ = State::Pick; current_.reset(); finished_ = closedCurrent_ = correction_ = false;
         error_.clear(); nextScan_ = pauseAt_ = retryAt_ = quietAt_ = otherWorldAt_ = 0; otherWorld_ = 0;
         requestedRevision_ = targets.Revision() + 1; targets.Refresh();
@@ -56,6 +75,8 @@ public:
     }
     void Stop(Access& a, bool releasePages = false) {
         running_ = pendingMove_ = false; state_ = State::Idle; current_.reset();
+        tipName_ = {}; submittedClaims_.clear(); claimReadyAt_.clear();
+        popupPages_.Reset();
         pauseAt_ = retryAt_ = 0; popupAt_.fill(0); resultAt_.fill(0); lootAt_ = 0; rescan_ = false; books_.clear(); skippedGames_.clear(); closedCurrent_ = false;
         std::exception_ptr first;
         try { Leave(a); } catch (...) {} // the scene may already be gone
@@ -81,8 +102,11 @@ public:
     }
 private:
     enum class State { Idle, Pick, Moving, Poll, Await, Puzzle, Cool };
-    struct Spec { const char* kind; int phase; const char* key; const char* label; bool anchor{}, attack{}, playable{}, oculus{}; };
-    struct Node { Target target; const Spec* spec{}; };
+    struct Spec {
+        const char* kind; int phase; const char* key; const char* label; bool anchor{}, attack{}, playable{}, oculus{};
+        bool RequiresActive() const { return (phase == 1 && !anchor) || (phase == 3 && !playable); }
+    };
+    struct Node { Target target; const Spec* spec{}; int visitMission{}; };
     struct UnitRef { int id{}, worldmap{}; };
     static constexpr Spec kSpecs[]{
         {"STP",1,"runtime.12","Main star-vein waypoint",true}, {"TransferPointSmall",1,"runtime.13","Waypoint",true},
@@ -150,9 +174,12 @@ private:
         if (manager) { auto* store = a.Call(manager, "GetMapStore"); if (store) a.Call(store, "setUnlockAllArea"); }
     }
     static bool AllDone(Access& a, Object* unit) {
-        // Replayable minigames reset their finish state once left, but every reward already taken means nothing is left to gain
         if (!a.Boolean(a.StaticCall(kUnits, "IsAllRewardClaimed", {unit}))) return false;
-        return a.Boolean(a.StaticCall(kUnits, "CanClaimAllReward", {unit})) || (a.Boolean(a.StaticCall(kUnits, "IsFinish", {unit})) && a.Boolean(a.Get(unit, "stateComplete")));
+        if (a.Boolean(a.StaticCall(kUnits, "CanClaimAllReward", {unit})) ||
+            (a.Boolean(a.StaticCall(kUnits, "IsFinish", {unit})) && a.Boolean(a.Get(unit, "stateComplete")))) return true;
+        // Replayable challenges can reset their finish flags after payout. An empty reward list proves nothing.
+        auto* config = a.Get(unit, "Config");
+        return config && !a.Ints(a.Get(config, "statusReward")).empty();
     }
     Object* Unit(Access& a, UnitRef ref) const {
         auto* manager = a.Static(kWorld, "PlayableUnitMgr");
@@ -161,47 +188,63 @@ private:
     }
     // The game checks the result of a rider challenge, a taiko song or bowling: a requested finish never lands and the challenge
     // cannot be left, so these stay for the player
-    static bool Manual(Access& a, Object* unit) {
-        auto* config = a.Get(unit, "Config"); const int type = config ? a.Int(a.Get(config, "type")) : 0;
-        return type == 2 || type == 18 || type == 19;
+    static bool ManualConfig(Access& a, Object* config) {
+        return config && RequiresManualPlay(a.Int(a.Get(config, "type")));
     }
-    static bool Manual(Access& a, int worldmap) {
-        for (auto* unit : a.Items(a.Get(a.Static(kWorld, "PlayableUnitMgr"), "PlayableUnits")))
-            if (a.Int(a.Get(unit, "worldmapId")) == worldmap) return Manual(a, unit);
-        return false;
+    static bool Manual(Access& a, const Target& target) {
+        for (auto* unit : a.Items(a.Get(a.Static(kWorld, "PlayableUnitMgr"), "PlayableUnits"))) {
+            if (a.Int(a.Get(unit, "worldmapId")) != target.id) continue;
+            if (auto* config = a.Get(unit, "Config")) return ManualConfig(a, config);
+        }
+        // Distant challenges may have no live unit until after we travel.
+        // A missing template is inconclusive. Keep the usual on-site checks.
+        if (target.playable <= 0) return false;
+        try { return ManualConfig(a, a.Table("TDPlayableTable", target.playable)); }
+        catch (const std::runtime_error&) { return false; }
     }
-    std::vector<UnitRef> NearbyUnits(Access& a, const Node& node) const {
+    // A running or nearby unit may belong to a different challenge. Only the
+    // current map object owns the interaction, reward and exit that follow.
+    std::vector<UnitRef> TargetUnits(Access& a, const Node& node) const {
         auto* manager = a.Static(kWorld, "PlayableUnitMgr"); std::vector<UnitRef> result;
         for (auto* unit : a.Items(a.Get(manager, "PlayableUnits"))) {
-            if (result.size() >= 3) break;
             const int id = a.Int(a.Get(unit, "id")), map = a.Int(a.Get(unit, "worldmapId"));
-            if (id <= 0 || skippedGames_.contains(map) || Manual(a,unit)) continue;
-            bool match = map == node.target.id || a.Boolean(a.Get(unit, "isRunning"));
-            if (!match) if (auto* point = a.Get(unit, "Pos")) match = Distance(a.Position(point), node.target.position) <= 26 * 26;
-            if (match && !AllDone(a, unit)) result.push_back({id,map});
+            if (id <= 0 || map != node.target.id || skippedGames_.contains(map) || ManualConfig(a, a.Get(unit, "Config"))) continue;
+            if (!AllDone(a, unit)) result.push_back({id,map});
         }
         return result;
     }
+    static bool Settled(Access& a, Object* unit) {
+        if (AllDone(a, unit)) return true;
+        // A transformation can return to idle while this target still owns
+        // the route. Do not restart it, or cut short a pending first payout.
+        if (a.Boolean(a.Get(unit, "isRunning")) || a.Boolean(a.StaticCall(kUnits, "IsFinish", {unit}))) return false;
+        return ChallengeProgress{}.Read(a, a.Int(a.Get(unit, "id"))).value_or(false);
+    }
     std::optional<bool> Completed(Access& a, const Node& node) const {
+        if (node.visitMission) return Report::VisitCredited(a, node.visitMission);
         if (node.spec->anchor) {
             const auto unlocks = TransferUnlocks(a, scene_); const auto found = unlocks.find(node.target.id);
             return found == unlocks.end() ? std::optional<bool>{} : found->second;
         }
         if (current_ && node.target.id == current_->target.id && !units_.empty()) {
-            for (const auto ref : units_) { auto* unit = Unit(a, ref); if (!unit || !AllDone(a, unit)) return false; }
+            for (const auto ref : units_) { auto* unit = Unit(a, ref); if (!unit || !Settled(a, unit)) return false; }
             return true;
         }
         if (Complete(a, node.target.id)) return true;
         if (node.spec->playable) {
             auto* manager = a.Static(kWorld, "PlayableUnitMgr");
             for (auto* unit : a.Items(a.Get(manager, "PlayableUnits")))
-                if (a.Int(a.Get(unit, "worldmapId")) == node.target.id && AllDone(a, unit)) return true;
+                if (a.Int(a.Get(unit, "worldmapId")) == node.target.id && Settled(a, unit)) return true;
         }
-        auto* server = a.Call(a.Map(), "GetServerData", {a.Box<std::int32_t>(node.target.id)});
+        return ServerComplete(a, node.target.id);
+    }
+    static bool ServerComplete(Access& a, int id) {
+        auto* server = a.Call(a.Map(), "GetServerData", {a.Box<std::int32_t>(id)});
         return server && a.Boolean(a.Get(server, "complete"));
     }
     std::pair<int, bool> Append(Access& a, Targets& targets, Vec3 origin) {
         bool ready = targets.LastScanReady(); int count{};
+        ChallengeProgress challenges;
         const auto unlocks = options_.waypoints ? TransferUnlocks(a, scene_) : std::map<int,bool>{};
         for (int phase = 1; phase <= 3; ++phase) {
             std::vector<Node> candidates;
@@ -211,14 +254,31 @@ private:
                 for (const auto& value : kSpecs) if (value.kind == row.kind && value.phase == phase) { spec = &value; break; }
                 if (!spec || (phase == 1 && !options_.waypoints) || (phase > 1 && options_.waypointsOnly) || (phase == 3 && !options_.puzzles)) continue;
                 if (phase == 2 && (row.kind == "Oculus" || row.kind == "Wumi" || row.kind == "KiboEgg" ? !options_.oculi : !options_.chests)) continue;
+                // Inactive dungeon entrances and mechanisms cannot be interacted with. Leave them unseen
+                // so a puzzle or a later refresh can make them eligible again.
+                if (spec->RequiresActive() && !row.active) continue;
+                if (spec->playable && challenges.Read(a, row.playable).value_or(false)) { seen_.insert(row.id); continue; }
+                Node node{row, spec};
                 if (spec->anchor) {
                     const auto found = unlocks.find(row.id);
                     if (found == unlocks.end()) { ready = false; continue; }
-                    if (found->second) { seen_.insert(row.id); continue; }
-                } else if (Completed(a, Node{row, spec}).value_or(false)) { seen_.insert(row.id); continue; }
+                    const bool simple = row.kind == "TransferPointSecondary";
+                    if (found->second) {
+                        if (!simple || Complete(a, row.id)) { seen_.insert(row.id); continue; }
+                        if (!Active(a, row.id)) continue;
+                        const auto mission = Report::WaypointVisit(a, scene_, row.id);
+                        if (!mission) { ready = false; continue; }
+                        if (*mission <= 0 || Report::VisitCredited(a, *mission)) { seen_.insert(row.id); continue; }
+                        node.visitMission = *mission;
+                    } else if (simple && Complete(a, row.id) && ServerComplete(a, row.id) && Report::WaypointVisit(a, scene_, row.id) == 0) {
+                        // Extra markers can remain locked after the object is complete.
+                        // With no visit mission, there is nothing left to interact with.
+                        seen_.insert(row.id); continue;
+                    }
+                } else if (Completed(a, node).value_or(false)) { seen_.insert(row.id); continue; }
                 Require(Finite(row.position) && std::abs(row.position.x) < 20000 && std::abs(row.position.z) < 20000 && row.position.y > -500 && row.position.y < 3000,
                     "World map target coordinates are invalid");
-                Node node{row, spec}; if (node.target.name.empty()) node.target.name = text_->Text(spec->key, spec->label);
+                if (node.target.name.empty()) node.target.name = text_->Text(spec->key, spec->label);
                 candidates.push_back(std::move(node)); seen_.insert(row.id);
             }
             while (!candidates.empty()) {
@@ -236,6 +296,7 @@ private:
     void Finish(Access& a, bool success, ULONGLONG now, std::string_view reason = {}) {
         // Quit first: if that throws, the retry finishes this target again instead of from a half-updated state
         if (!success) Leave(a);
+        claimReadyAt_.clear();
         if (success) { ++done_; error_.clear(); } else { ++skipped_; error_ = reason; }
         finished_ = true; reply_.Reset(a.r); attackPending_ = false;
         state_ = State::Cool; waitAt_ = now + static_cast<ULONGLONG>(options_.delay * 1000);
@@ -309,22 +370,39 @@ private:
         ++attempts_; nextInteract_ = now + 1000; state_ = State::Await;
         if (node.spec->attack) AttackState(a,node); else Interact(a,node.target.id,false);
     }
-    // The claim ignores a null or empty list: it takes the reward slot indices, one per entry of the playable's statusReward
+    // No configured rewards means there is no slot zero to claim.
     static Object* RewardSlots(Access& a, Object* unit) {
-        auto* list = a.r.NewGeneric("System.Collections.Generic.List`1, mscorlib",{"System.Int32"});
         const auto slots = a.Ints(a.Get(a.Get(unit,"Config"),"statusReward")).size();
-        for (std::size_t index{}; index < std::max<std::size_t>(slots,1); ++index) a.Call(list,"Add",{a.Box<std::int32_t>(static_cast<std::int32_t>(index))});
+        if (!slots) return nullptr;
+        auto* list = a.r.NewGeneric("System.Collections.Generic.List`1, mscorlib",{"System.Int32"});
+        for (std::size_t index{}; index < slots; ++index) a.Call(list,"Add",{a.Box<std::int32_t>(static_cast<std::int32_t>(index))});
         return list;
     }
     void Drive(Access& a, Object* unit, bool allowStart, bool& acted) {
         if (!a.Boolean(a.Get(unit,"initialized"))) return;
+        const int id = a.Int(a.Get(unit,"id"));
+        if (id <= 0 || submittedClaims_.contains(id)) return;
+        if (AllDone(a, unit)) { claimReadyAt_.erase(id); return; }
         if (!a.Boolean(a.StaticCall(kUnits,"IsFinish",{unit}))) {
+            claimReadyAt_.erase(id);
             if (!a.Boolean(a.Get(unit,"isRunning"))) { if (!allowStart) return; a.StaticCall(kUnits,"TryStartPlayable",{unit,nullptr}); }
             else a.StaticCall(kUnits,"SetPlayableUnitFinish",{unit,a.Box<std::int32_t>(0),nullptr,a.Box<std::uint32_t>(9999)});
-        } else if (!a.Boolean(a.Get(unit,"stateComplete"))) a.StaticCall(kUnits,"SetPlayableUnitComplete",{unit,a.Box<std::int32_t>(0),nullptr});
-        else if (a.Boolean(a.StaticCall(kUnits,"CanClaimAllReward",{unit})) && !a.Boolean(a.StaticCall(kUnits,"IsAllRewardClaimed",{unit})))
-            a.StaticCall(kUnits,"ClaimPlayableFinishRewards",{unit,RewardSlots(a,unit),a.Box<std::int32_t>(-1),nullptr});
-        else return;
+        } else if (!a.Boolean(a.Get(unit,"stateComplete"))) {
+            claimReadyAt_.erase(id);
+            a.StaticCall(kUnits,"SetPlayableUnitComplete",{unit,a.Box<std::int32_t>(0),nullptr});
+        } else if (a.Boolean(a.StaticCall(kUnits,"CanClaimAllReward",{unit})) && !a.Boolean(a.StaticCall(kUnits,"IsAllRewardClaimed",{unit}))) {
+            // Some challenges briefly look claimable while their automatic payout is in flight.
+            // Recheck eligibility on a later tick before building a manual claim.
+            constexpr ULONGLONG payoutGraceMs = 2100;
+            const auto now = GetTickCount64();
+            if (now < claimReadyAt_.try_emplace(id, now + payoutGraceMs).first->second) return;
+            auto* slots = RewardSlots(a,unit);
+            if (!slots) return;
+            // An accepted request can outlive the next 750 ms tick. Only the game can confirm completion.
+            if (!a.Boolean(a.StaticCall(kUnits,"ClaimPlayableFinishRewards",{unit,slots,a.Box<std::int32_t>(-1),nullptr}))) return;
+            submittedClaims_.insert(id);
+            claimReadyAt_.erase(id);
+        } else { claimReadyAt_.erase(id); return; }
         acted = true;
     }
     bool FinishMinigame(Access& a, ULONGLONG now) {
@@ -333,8 +411,12 @@ private:
             auto* unit = Unit(a,ref);
             if (!unit || a.Int(a.Get(unit,"worldmapId")) != current_->target.id) continue;
             if (now < jengaFinishAt_) return true;
-            jengaFinishAt_ = now + 750; ++attempts_;
-            bool acted{}; Drive(a,unit,false,acted); return acted;
+            jengaFinishAt_ = now + 750;
+            bool acted{}; Drive(a,unit,false,acted);
+            const auto wait = claimReadyAt_.find(ref.id);
+            if (wait != claimReadyAt_.end() && now < wait->second) return true;
+            ++attempts_;
+            return acted;
         }
         return false;
     }
@@ -342,11 +424,20 @@ private:
     static Object* Page(Access& a, const char* name) {
         return a.r.Invoke(a.r.Method(kUi,"GetPage","Azur.Gameplay.UI.Page",{"System.String"},true),nullptr,{a.String(name)});
     }
+    // UI groups can be sparse: GetShowedTopPage throws for an unregistered group.
+    // Query the two dialog pages by name, including their opening transition.
+    static std::string_view CommonTip(Access& a) {
+        const auto* shown = a.r.TryMethod(kUi, "IsPageOpeningOrOpened", "System.Boolean", {"System.String"}, true);
+        if (!shown) return {};
+        if (a.Boolean(a.r.Invoke(shown, nullptr, {a.String("pageNetCommonTip")}))) return "PageNetCommonTip";
+        if (a.Boolean(a.r.Invoke(shown, nullptr, {a.String("pageCommonTip")}))) return "PageCommonTip";
+        return {};
+    }
     bool Popups(Access& a, ULONGLONG now) {
         auto* ui = a.Global("L_UI"); bool blocked{};
         for (std::size_t i{}; i < 4; ++i) {
             if (!ui || !a.Get(ui,"checkPageOpen")) continue;
-            const bool opened = a.Boolean(a.Call(ui,"checkPageOpen",{a.String(kPages[i])}));
+            const bool opened = popupPages_.Open(a,ui,kPages[i],now);
             if (!opened) { popupAt_[i] = 0; continue; }
             blocked = true; if (now < popupAt_[i]) continue; popupAt_[i] = now + 500;
             try {
@@ -359,7 +450,7 @@ private:
         }
         for (std::size_t i{}; i < std::size(kResults); ++i) {
             if (!ui || !a.Get(ui,"checkPageOpen")) break;
-            if (!a.Boolean(a.Call(ui,"checkPageOpen",{a.String(kResults[i])}))) { resultAt_[i] = 0; continue; }
+            if (!popupPages_.Open(a,ui,kResults[i],now)) { resultAt_[i] = 0; continue; }
             blocked = true; if (now < resultAt_[i]) continue; resultAt_[i] = now + 500;
             try { Require(!a.False(a.Call(ui,"close",{a.String(kResults[i])})),"Result page could not close"); }
             catch (const std::exception& exception) { error_ = exception.what(); }
@@ -459,11 +550,9 @@ private:
                 if (hero && a.Boolean(a.Call(hero,"IsValid"))) {
                     auto* data = a.Get(a.Get(hero,"entity"),"data"); const auto id = a.Int(a.Get(data,"entityId"));
                     bool needs = a.Boolean(a.StaticCall("Lens.Gameplay.Modules.BigWorld.EntityManager","IsEntityDead",{a.Box<std::int32_t>(id)}));
-                    auto* alive = a.Get(data,"aliveProperty");
-                    if (!needs && alive) {
-                        const auto hp = a.Number(a.Get(alive,"hp"));
-                        const auto maximum = a.Number(a.Get(alive,"TotalHp"));
-                        needs = maximum > 0 && hp / maximum < 0.38;
+                    if (!needs) {
+                        const auto percent = cabbird::plugins::native_aura::Aura::RemainingPercent(a.r,data);
+                        needs = percent && *percent > 0 && *percent < 38;
                     }
                     if (needs) { lastHeal_ = now; a.Call(a.Global("L_StarHealingStore"),"req_CSProtoWorldMapActiveBehavior"); }
                 }
@@ -499,7 +588,8 @@ private:
             return;
         }
         otherWorld_ = 0; otherWorldAt_ = 0;
-        if (Popups(a,now)) { Pause(now); return; }
+        tipName_ = CommonTip(a);
+        if (WaitingForTip() || Popups(a,now)) { Pause(now); return; }
         auto* map = a.Map();
         if (!a.World() || !map || scene != scene_ || a.False(a.Get(map,"IsScenePrepared"))) { Pause(now); return; }
         const auto player = cabbird::plugins::ReadPlayer(player_);
@@ -540,8 +630,16 @@ private:
                 if (targets.Scanning() || !targets.Ready() || targets.Scene() != scene_ || targets.Revision() < requestedRevision_) return;
                 requestedRevision_ = 0; nextScan_ = now + 750;
                 const auto [added, ready] = Append(a,targets,origin);
-                if (added) { quietAt_ = 0; emptyScans_ = 0; break; }
-                if (!ready) { quietAt_ = 0; emptyScans_ = 0; return; }
+                if (added) { quietAt_ = 0; emptyScans_ = incompleteScans_ = 0; break; }
+                if (!ready) {
+                    quietAt_ = 0; emptyScans_ = 0;
+                    if (++incompleteScans_ >= 8) {
+                        Stop(a);
+                        error_ = text_->Text("error.scan", "Exploration stopped after repeated incomplete map scans. Refresh and retry.");
+                    }
+                    return;
+                }
+                incompleteScans_ = 0;
                 if (!quietAt_) quietAt_ = now; ++emptyScans_;
                 if (emptyScans_ >= 3 && now - quietAt_ >= 2000) {
                     if (options_.claim && now >= lastClaim_ + 10000) { report.Claim(a); lastClaim_ = now; }
@@ -549,11 +647,17 @@ private:
                 }
                 return;
             }
+            ChallengeProgress challenges;
             while (index_ < route_.size()) {
                 auto node = route_[index_]; const auto completed = Completed(a,node);
                 if (!completed) { ++index_; ++skipped_; continue; }
-                if (*completed) { ++index_; ++done_; continue; }
-                if (node.spec->playable && Manual(a,node.target.id)) { ++index_; ++skipped_; continue; }
+                if (*completed || (node.spec->playable && challenges.Read(a, node.target.playable).value_or(false))) {
+                    ++index_; ++done_; continue;
+                }
+                if ((node.visitMission > 0 || node.spec->RequiresActive()) && !Active(a, node.target.id)) {
+                    seen_.erase(node.target.id); ++index_; ++skipped_; continue;
+                }
+                if (node.spec->playable && Manual(a,node.target)) { ++index_; ++skipped_; ++manualSkipped_; continue; }
                 current_ = std::move(node); ++index_; units_.clear(); finished_ = closedCurrent_ = booksChecked_ = false;
                 phase_ = current_->spec->phase; attempts_ = 0; nextInteract_ = now;
                 auto destination = current_->target.position;
@@ -570,12 +674,17 @@ private:
             Finish(a,true,now); return;
         }
         if (closedCurrent_) { skippedGames_.insert(current_->target.id); Finish(a,false,now,text_->Text("runtime.43","Left unfinished minigame")); return; }
-        if (now >= deadline_) { Finish(a,false,now,"Target did not complete after bounded retries"); return; }
+        if (now >= deadline_) {
+            Finish(a, false, now, "Target did not complete after bounded retries, skipped " + TipContext());
+            return;
+        }
         if (now - holdAt_ >= 180 && Distance(origin,destination_) > .15*.15) {
             Move(player,destination_); stateBeforeMove_ = state_; state_ = State::Moving;
             // Arrival of a correction must preserve interaction state/deadline
             correction_ = true; holdAt_ = now; return;
         }
+        // Proximity credits a visit. Never send an unlock interaction for an open node.
+        if (current_->visitMission) return;
         if (attackPending_) if (const auto reply = reply_.Poll(a.r)) {
             reply_.Reset(a.r); attackPending_ = false;
             Require(reply->code == 0,"Breakable state request was rejected by the game"); Interact(a,current_->target.id,true);
@@ -586,8 +695,8 @@ private:
             if (!active && !current_->spec->playable) return;
             Guard(a,now);
             if (phase_ == 3) {
-                auto nearby = NearbyUnits(a,*current_);
-                if (!nearby.empty()) { units_ = std::move(nearby); state_ = State::Puzzle; }
+                auto matched = TargetUnits(a,*current_);
+                if (!matched.empty()) { units_ = std::move(matched); state_ = State::Puzzle; }
                 else if (current_->spec->playable) return;
                 else Request(a,*current_,now);
             } else Request(a,*current_,now);
@@ -610,12 +719,14 @@ private:
     Handle errorSet_;
     std::vector<Handle> quitOptions_, exitPages_;
     std::array<bool,4> present_{};
+    PopupPages popupPages_;
     std::array<ULONGLONG,8> popupAt_{};
     std::array<ULONGLONG,std::size(kResults)> resultAt_{};
     ULONGLONG lootAt_{};
     std::vector<int> tips_;
     std::vector<UnitRef> units_;
-    std::set<int> ownedErrors_, seen_, books_, skippedGames_;
+    std::set<int> ownedErrors_, seen_, books_, skippedGames_, submittedClaims_;
+    std::map<int, ULONGLONG> claimReadyAt_;
     std::vector<Node> route_;
     std::optional<Node> current_;
     AutomaticOptions options_;
@@ -625,8 +736,9 @@ private:
     std::uint32_t stateMessage_{},baseline_{},moveSequence_{},requestedRevision_{};
     ULONGLONG nextScan_{},quietAt_{},pauseAt_{},retryAt_{},otherWorldAt_{},startedAt_{},holdAt_{},deadline_{},nextInteract_{},waitAt_{},moveDeadline_{},jengaFinishAt_{},lastHeal_{},lastClaim_{};
     std::size_t index_{};
-    int scene_{},otherWorld_{},phase_{},done_{},skipped_{},attempts_{},retries_{},emptyScans_{};
+    int scene_{},otherWorld_{},phase_{},done_{},skipped_{},manualSkipped_{},attempts_{},retries_{},emptyScans_{},incompleteScans_{};
     State state_{},stateBeforeMove_{};
+    std::string_view tipName_{};
     bool rescan_{},running_{},pendingMove_{},moveObserved_{},attackPending_{},finished_{},closedCurrent_{},booksChecked_{},correction_{};
     std::string error_;
 };

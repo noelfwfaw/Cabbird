@@ -1,6 +1,7 @@
 #pragma once
 #include "cabbird/plugin_support/automation.hpp"
 #include "cabbird/plugin_support/feature_hotkeys.hpp"
+#include "exploration_popups.hpp"
 #include "exploration_targets.hpp"
 #include "farm_native.hpp"
 #include "cabbird/sdk/profile.hpp"
@@ -55,6 +56,7 @@ public:
     void Load(const CabbirdHostApiV1* host,const std::filesystem::path&,sdk::Localizer& text) {
         text_=&text;
         core_=Query<CabbirdCoreServiceV1>(host,CABBIRD_CORE_SERVICE_V1_ID);
+        popupPages_.Bind(core_);
         player_=Query<CabbirdUnityPlayerServiceV1>(host,CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
         teleport_=Query<CabbirdUnityPlayerTeleportServiceV1>(host,CABBIRD_UNITY_PLAYER_TELEPORT_SERVICE_V1_ID);
         motion_=Query<CabbirdUnityPlayerMotionServiceV1>(host,CABBIRD_UNITY_PLAYER_MOTION_SERVICE_V1_ID);
@@ -127,7 +129,7 @@ public:
             const auto now=GetTickCount64();
             if(suspendedSince_){Log("Automatic collection: resumed after "+std::to_string((now-suspendedSince_)/1000)+"s");suspendedSince_=0;resumeAt_=now+1500;}
             if(area_.active&&now>=area_.backAt)RestoreArea(a);
-            if(command==Action::Start){Halt(a);Require(effective_.groups!=0,"Select at least one automatic collection group");runGroups_=effective_.groups;runKeyword_=effective_.keyword;running_=true;popupLogged_.fill(false);popupCheck_=0;phase_=Phase::Seek;emptyRevision_=0;seekSince_=0;travelFailures_=0;resumeAt_=0;moveRetryUntil_=0;hopPending_=false;scene_=a.Scene();failed_.store(false);}
+            if(command==Action::Start){Halt(a);Require(effective_.groups!=0,"Select at least one automatic collection group");runGroups_=effective_.groups;runKeyword_=effective_.keyword;running_=true;phase_=Phase::Seek;emptyRevision_=0;seekSince_=0;travelFailures_=0;resumeAt_=0;moveRetryUntil_=0;hopPending_=false;scene_=a.Scene();failed_.store(false);}
             else if(command==Action::Stop)Halt(a);
             else if(command==Action::Skip&&running_){CancelTravel();phase_=Phase::Seek;current_.reset();}
             else if(command==Action::Reset){visited_[a.Scene()].clear();done_=gone_=0;targets.Refresh();effects_.Reset(runtime,extended);failed_.store(false);}
@@ -162,7 +164,7 @@ public:
             auto* ui=a.Global("L_UI");if(!ui||!a.Get(ui,"checkPageOpen")||!a.Get(ui,"close"))return;
             for(std::size_t i{};i<std::size(kPopups);++i){
                 try{
-                    if(!a.Boolean(a.Call(ui,"checkPageOpen",{a.String(kPopups[i])})))continue;
+                    if(!popupPages_.Open(a,ui,kPopups[i],now))continue;
                     a.Call(ui,"close",{a.String(kPopups[i])});
                     if(!popupLogged_[i]){popupLogged_[i]=true;Log(std::string("Automatic collection: closed reward popup ")+kPopups[i]+" (further closes are silent)");}
                 }catch(...){}
@@ -187,6 +189,7 @@ public:
     }
     void Halt(exploration::Access& a){
         suspendedSince_=0;
+        popupLogged_.fill(false);popupCheck_=0;popupPages_.Reset();
         action_.store(Action::None);running_=false;phase_=Phase::Idle;current_.reset();waitSince_=0;
         std::exception_ptr first;
         try{CancelTravel();}catch(...){first=std::current_exception();}
@@ -509,6 +512,7 @@ private:
     CabbirdGenerationHandleV1 hold_{};std::array<double,3> target_{};
     std::uint64_t entity_{},generation_{},done_{},gone_{};
     std::uint32_t baseline_{},sequence_{},emptyRevision_{};
+    exploration::PopupPages popupPages_;
     ULONGLONG deadline_{},phaseUntil_{},nextCheck_{},groundAt_{},waitSince_{},stayStart_{},stayCap_{},seekSince_{},suspendedSince_{},resumeAt_{},moveRetryUntil_{};bool seekLogged_{},hopPending_{};std::array<bool,3> popupLogged_{};ULONGLONG popupCheck_{};int travelFailures_{};
     bool configured_{},running_{},pending_{},observed_{},landing_{};
     Phase phase_{};int scene_{},runGroups_{},remaining_{};std::string runKeyword_;

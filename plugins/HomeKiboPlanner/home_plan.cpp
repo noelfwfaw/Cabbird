@@ -629,8 +629,7 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
                 if (!slot.key) break;
                 const auto* current = CurrentPetOf(snapshot, build, slot);
                 const std::string_view key(slot.key);
-                const bool keep = !options.lean || HasGatherPlacement(build.buildId) ||
-                    build.buildId == 130051 || build.buildId == 20171 ||
+                const bool keep = !options.lean || slot.field == Field::Gather || build.buildId == 20171 ||
                     (options.mill && build.productType == 19) ||
                     (options.hatch && key == "hatch" && hatchSlots++ < 3);
                 if (keep) {

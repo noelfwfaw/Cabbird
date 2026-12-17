@@ -8,6 +8,7 @@
 #include <Windows.h>
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <cstddef>
 
 #include <cstring>
@@ -353,10 +354,10 @@ public:
         map_bound_ = true;
     }
 
-    Vec3 Cursor(const Managed& m, float& search_height) {
+    std::optional<Vec3> Cursor(const Managed& m, float& search_height) {
         BindMap(m);
         auto* name = m.NewString("pageBigMap"); // Game page identifier, not UI copy.
-        Require(m.Call<bool>(shown_, "System.Boolean", nullptr, {name}), "Open the world map first");
+        if (!m.Call<bool>(shown_, "System.Boolean", nullptr, {name})) return std::nullopt;
         auto* page = m.Call(page_, nullptr, {name});
         Require(page && m.Api().il2cpp_object_get_class(page) == page_class_, "Map page class does not match");
         auto* data = m.Read<Object*>(page, data_);

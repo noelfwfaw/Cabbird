@@ -226,7 +226,8 @@ public:
                                    int defaultMode = 0,
                                    std::function<bool(CabbirdIl2CppObjectV1*, std::string_view)> objectAccept = {},
                                    bool hitCollections = false,
-                                   float hitDistance = 0.0f) {
+                                   float hitDistance = 0.0f,
+                                   std::function<bool(Object*)> hitCollection = {}) {
         if (!PlayerValid(player)) return false;
         const auto* blocked = m.Resolve(r, m.Find(r, "Lens.Gameplay.Modules.Azur.WorldAdapter"),
             "IsBlockBattleByUI", "System.Boolean", {}, true);
@@ -266,12 +267,18 @@ public:
             // starting the process: the damage step is asked from the unit behind it, and the server
             // decides the outcome.
             if (hitCollections && name.ends_with(".HitCollectionAction")) {
-                // A hit in the middle of a swing restarts the animation, which shows as a stutter.
-                if (m.Field<std::int32_t>(r, action.get(), "m_InteractAnimProcessID", "System.Int32") != -1)
-                    continue;
+                // Route breakable nodes through the caller's server-state workflow when provided.
+                // Other callers retain the native animation guard below.
                 // Gather nodes follow their own reach; the pickup distance is a different job.
                 const auto reach = hitDistance > 0.0f ? hitDistance : distance;
                 if (!InDistance(point, player, reach)) continue;
+                if (hitCollection) {
+                    if (!hitCollection(object)) continue;
+                    if (dispatchedSid) *dispatchedSid = m.Value<std::int32_t>(r, object, "GetSID", "System.Int32");
+                    return true;
+                }
+                if (m.Field<std::int32_t>(r, action.get(), "m_InteractAnimProcessID", "System.Int32") != -1)
+                    continue;
                 auto sid = m.Value<std::int32_t>(r, object, "GetSID", "System.Int32");
                 const auto now = GetTickCount64();
                 if (sid == lastHitSid_ && now - lastHitTick_ < 300) continue;

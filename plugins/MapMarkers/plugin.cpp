@@ -3018,6 +3018,10 @@ std::int32_t CurrentWorldId(const Runtime& runtime) {
     return worldId;
 }
 
+bool CanPickEgg(const Egg& egg, std::int32_t world) {
+    return world > 0 && egg.mapId == world && egg.pickable && !egg.complete && egg.hasPosition;
+}
+
 void ReadEggs(const Runtime& runtime, Context& c) {
     std::vector<Egg> eggs;
     Object* map = MapService(runtime);
@@ -3038,7 +3042,7 @@ void ReadEggs(const Runtime& runtime, Context& c) {
         std::vector<std::int32_t> ids;
         if (!EggIdsOfCity(runtime, map, cityId, ids)) continue;
         for (const auto id : ids) {
-            if (!seen.insert(id).second) continue;
+            if (seen.contains(id)) continue;
             Egg egg;
             egg.id = id;
             egg.objectId = id;
@@ -3049,6 +3053,9 @@ void ReadEggs(const Runtime& runtime, Context& c) {
             egg.hasPosition = WorldMapPosition(runtime, id, cityId, egg.position);
             if (!egg.hasPosition)
                 egg.hasPosition = EggServerPosition(runtime, c, map, id, egg.position);
+            // A live egg with the same id may supply the missing position below.
+            if (!egg.hasPosition) continue;
+            seen.insert(id);
             egg.complete = ObjectComplete(runtime, map, id);
             egg.active = ObjectActive(runtime, map, id);
             // The eggs of the map are objects the game can pick up.
@@ -3676,8 +3683,9 @@ DailyThere LookForDailyChest(const Runtime& runtime, Context& c, Object* map, Pi
 // what the server says of the object itself, as opposed to its place.  A
 // chest the run does not find is seen this way.  Game domain only.
 
-void NextPickup(Context& c) {
-    c.pickupRunIndex.fetch_add(1);
+// The first target of a new run must not inherit retries or a map change
+// from a run the player stopped early.
+void ResetPickupStep(Context& c) {
     c.pickupStep_ = PickupStep::Moving;
     c.pickupMoveAsked_ = false;
     c.pickupMapAsked_ = false;
@@ -3690,6 +3698,11 @@ void NextPickup(Context& c) {
     c.pickupDailyAsks_ = 0;
     c.pickupTimer_ = 0.0;
     c.pickupTries_ = 0;
+}
+
+void NextPickup(Context& c) {
+    c.pickupRunIndex.fetch_add(1);
+    ResetPickupStep(c);
 }
 
 // Whether the player stands at the place.
@@ -3895,6 +3908,12 @@ void RunPickup(const Runtime& runtime, cabbird::plugins::native::Runtime& native
             // not a pickup, and the run must not count it as one.
             bool wasActive{};
             c.pickupWasComplete_ = ObjectTaken(runtime, map, pickup.objectId, wasActive);
+            if (pickup.isEgg && c.pickupWasComplete_) {
+                c.pickupRunSkipped.fetch_add(1);
+                say("the egg was already taken");
+                NextPickup(c);
+                return;
+            }
             // A chest is opened the way the game opens it when the player
             // presses the key: the button of the game is pressed for it.
             // The game keeps every object the player can interact with in one
@@ -3984,7 +4003,8 @@ void RunPickup(const Runtime& runtime, cabbird::plugins::native::Runtime& native
                             ObjectDebugInfo(runtime, map, pickup.objectId));
                     break;
                 case ChestPress::Refused:
-                    if (!pickup.isDaily) say("the game did not open the chest");
+                    if (pickup.isEgg) say("the egg pickup could not be started");
+                    else if (!pickup.isDaily) say("the game did not open the chest");
                     break;
                 case ChestPress::Unavailable:
                     say("the button of the game is not there");
@@ -4151,14 +4171,8 @@ void RunPickup(const Runtime& runtime, cabbird::plugins::native::Runtime& native
                 return;
             }
             if (complete) {
-                if (c.pickupWasComplete_) {
-                    // The object was already taken before this run asked for it.
-                    c.pickupRunSkipped.fetch_add(1);
-                    say("the object was already taken");
-                } else {
-                    c.pickupRunPicked.fetch_add(1);
-                    say("the object is taken");
-                }
+                c.pickupRunPicked.fetch_add(1);
+                say("the object is taken");
                 NextPickup(c);
                 return;
             }
@@ -6245,53 +6259,28 @@ CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* raw, const CabbirdIl2CppApiV2* ap
                         " are in a map the game does not name";
                     c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
                 }
-            } else if (c.pickupRunAll.load()) {
-                // Only the eggs that stand in the map the player is in are
-                // walked. An egg of another map is at a place the player is not
-                // at, and the coordinates of a map mean nothing in another map,
-                // so walking an egg of another map takes the player to the wrong
-                // place. The eggs of the other maps are picked up when the
-                // player walks them from their own map.
+            } else {
                 const auto world = CurrentWorldId(runtime);
+                const bool all = c.pickupRunAll.load();
+                const auto wanted = c.pickupRunSingle.load();
                 std::set<std::int32_t> objects;
                 for (const auto& egg : c.eggs_) {
-                    if (!egg.pickable) continue;
-                    if (egg.complete) continue;
-                    if (!world || !egg.mapId || egg.mapId != world) continue;
-                    if (!objects.insert(egg.objectId).second) continue;
+                    if (!all && egg.id != wanted) continue;
+                    // Check the position before a duplicate can claim the object id.
+                    if (!CanPickEgg(egg, world)) continue;
+                    if (all && !objects.insert(egg.objectId).second) continue;
                     Pickup item;
                     item.objectId = egg.objectId;
                     item.mapId = egg.mapId;
                     item.position = egg.position;
                     item.isEgg = true;
                     c.pickupQueue_.push_back(item);
-                }
-            } else {
-                const auto wanted = c.pickupRunSingle.load();
-                for (const auto& egg : c.eggs_) {
-                    if (egg.id != wanted) continue;
-                    if (!egg.pickable || !egg.mapId || egg.mapId != CurrentWorldId(runtime)) continue;
-                    Pickup item;
-                    item.objectId = egg.objectId;
-                    item.mapId = egg.mapId;
-                    item.position = egg.position;
-                    item.isEgg = true;
-                    c.pickupQueue_.push_back(item);
-                    break;
+                    if (!all) break;
                 }
             }
             c.pickupRunIndex.store(0);
             c.pickupRunTotal.store(static_cast<std::int32_t>(c.pickupQueue_.size()));
-            c.pickupStep_ = PickupStep::Moving;
-            c.pickupMoveAsked_ = false;
-            c.pickupMapAsked_ = false;
-            c.pickupPickedAsked_ = false;
-            c.pickupDailyAsked_ = false;
-            c.pickupDailySince_ = 0.0;
-            c.pickupDailyLook_ = 0.0;
-            c.pickupDailyDeadline_ = 0.0;
-            c.pickupDailyAsks_ = 0;
-            c.pickupTimer_ = 0.0;
+            ResetPickupStep(c);
             c.pickupRunActive.store(!c.pickupQueue_.empty());
             if (c.core && c.core->log) {
                 std::string detail = "MapMarkers: the run of the pickups walks " +
@@ -6561,11 +6550,14 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
 
         // The kibo eggs of the world.
         if (model && !model->eggs.empty()) {
+            const auto world = c.worldId_.load();
             // The run that picks the eggs up, and the way to stop it.
             {
                 const auto pick = c.text.Text("action.pick_eggs", "Pick up every egg");
-                if (c.ui->button_enabled(c.ui->user, StringView(pick), 0, 0,
-                        !c.pickupRunActive.load())) {
+                const bool canPick = !c.pickupRunActive.load() &&
+                    std::any_of(model->eggs.begin(), model->eggs.end(),
+                        [world](const Egg& egg) { return CanPickEgg(egg, world); });
+                if (c.ui->button_enabled(c.ui->user, StringView(pick), 0, 0, canPick)) {
                     c.pickupRunPicked.store(0);
                     c.pickupRunSkipped.store(0);
                     c.pickupRunAll.store(true);
@@ -6605,15 +6597,15 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 for (const auto& egg : model->eggs) {
                     c.ui->table_next_row(c.ui->user);
                     cell(std::to_string(egg.id));
-                    cell(c.text.Text("state.egg_live", "spawned now"));
+                    cell(egg.complete ? c.text.Text("state.done", "Done") : c.text.Text("state.egg_live", "spawned now"));
                     cell(egg.mapName.empty() ? std::to_string(egg.mapId) : egg.mapName);
-                    cell(std::to_string(egg.position.x) + ", " + std::to_string(egg.position.y) +
-                        ", " + std::to_string(egg.position.z));
+                    cell(egg.hasPosition ? std::to_string(egg.position.x) + ", " + std::to_string(egg.position.y) +
+                        ", " + std::to_string(egg.position.z) : "-");
                     c.ui->table_next_column(c.ui->user);
                     const std::string button = std::string(c.text.Text("action.pick_egg",
                         "Pick up")) + "##egg" + std::to_string(egg.id);
                     if (c.ui->button_enabled(c.ui->user, StringView(button), 0, 0,
-                            egg.hasPosition && !c.pickupRunActive.load())) {
+                            CanPickEgg(egg, world) && !c.pickupRunActive.load())) {
                         c.pickupRunPicked.store(0);
                         c.pickupRunSkipped.store(0);
                         c.pickupRunAll.store(false);

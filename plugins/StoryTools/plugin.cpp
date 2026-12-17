@@ -30,6 +30,7 @@ using namespace cabbird::sdk;
 constexpr auto kId = "cabbird.story-tools";
 constexpr auto kVersion = "1.0.0";
 constexpr auto kConfigId = "settings";
+// Keep optional legacy "safeGuard" accepted so v1.5.0 configs still validate on load.
 constexpr std::string_view kSchema = R"({"type":"object","required":["enabled","unlockSkip","autoPlay","speedEnabled","playbackSpeed"],"additionalProperties":false,"properties":{"enabled":{"type":"boolean"},"unlockSkip":{"type":"boolean"},"autoPlay":{"type":"boolean"},"autoSkip":{"type":"boolean"},"autoPick":{"type":"boolean"},"skipAnimation":{"type":"boolean"},"closeTutorial":{"type":"boolean"},"skipGuide":{"type":"boolean"},"safeGuard":{"type":"boolean"},"speedEnabled":{"type":"boolean"},"playbackSpeed":{"type":"number","minimum":1,"maximum":9}}})";
 constexpr auto kStoryManager = "Lens.Gameplay.Story.StoryManager";
 constexpr auto kStoryPage = "Azur.Gameplay.UI.PageStory";
@@ -46,7 +47,6 @@ struct Settings final {
     bool skip_animation{};
     bool close_tutorial{};
     bool skip_guide{};
-    bool safe_guard{true};
     bool speed_enabled{};
     float playback_speed{3};
 };
@@ -220,8 +220,7 @@ bool RestoreSettings(Context& ctx) {
         return found.code == CABBIRD_STATUS_V1_NOT_FOUND || (Succeeded(found) && ReadBoolean(ctx, document.handle, key, value));
     };
     if (!read_optional("autoPick", settings.auto_pick) || !read_optional("skipAnimation", settings.skip_animation) ||
-        !read_optional("closeTutorial", settings.close_tutorial) || !read_optional("skipGuide", settings.skip_guide) ||
-        !read_optional("safeGuard", settings.safe_guard)) return false;
+        !read_optional("closeTutorial", settings.close_tutorial) || !read_optional("skipGuide", settings.skip_guide)) return false;
     JsonValue speed(ctx.json);
     double parsed_speed{};
     if (!Succeeded(ctx.json->object_find(ctx.json->user, document.handle, StringView("playbackSpeed"), &speed.handle)) ||
@@ -249,8 +248,6 @@ void QueueSettings(Context& ctx, const Settings& settings) {
     document += settings.close_tutorial ? "true" : "false";
     document += ",\"skipGuide\":";
     document += settings.skip_guide ? "true" : "false";
-    document += ",\"safeGuard\":";
-    document += settings.safe_guard ? "true" : "false";
     document += ",\"speedEnabled\":";
     document += settings.speed_enabled ? "true" : "false";
     document += ",\"playbackSpeed\":";
@@ -274,13 +271,12 @@ void PublishIntent(Context& ctx, const Settings& settings) noexcept {
     ctx.skip_requested.store(settings.enabled && settings.auto_skip, std::memory_order_release);
     ctx.playback_speed.store(settings.playback_speed, std::memory_order_relaxed);
     ctx.speed_requested.store(settings.enabled && settings.speed_enabled, std::memory_order_release);
-    ctx.extension.SetIntentFlags(settings.enabled && settings.auto_skip, settings.enabled && settings.unlock_skip);
+    ctx.extension.SetAutoSkipIntent(settings.enabled && settings.auto_skip);
     ctx.extension.options = settings.enabled ?
         (settings.auto_pick ? story_extension::AutoPick : 0U) |
         (settings.skip_animation ? story_extension::SkipAnimation : 0U) |
         (settings.close_tutorial ? story_extension::CloseTutorial : 0U) |
-        (settings.skip_guide ? story_extension::SkipGuide : 0U) |
-        (settings.safe_guard ? story_extension::SafeGuard : 0U) : 0U;
+        (settings.skip_guide ? story_extension::SkipGuide : 0U) : 0U;
 }
 CabbirdStatusV1 BindHotkeys(Context& ctx, const CabbirdHostApiV1* host) {
     using Hotkeys = cabbird::plugins::FeatureHotkeys;
@@ -303,7 +299,6 @@ CabbirdStatusV1 BindHotkeys(Context& ctx, const CabbirdHostApiV1* host) {
     toggle("story.skip-animation", "settings.skip-animation", "Skip story animations", &Settings::skip_animation);
     toggle("story.auto-tutorial", "settings.close-tutorial", "Automatically close tutorials", &Settings::close_tutorial);
     toggle("story.auto-guide", "settings.skip-guide", "Automatically skip active guides", &Settings::skip_guide);
-    toggle("story.safe-guard", "settings.safe-guard", "Safe-skip guard", &Settings::safe_guard);
     toggle("story.speed", "settings.speed-enabled", "Override story playback speed", &Settings::speed_enabled);
     const auto action = [&](const char* id, const char* key, const char* english, story_extension::Action command) {
         entries.push_back({id, key, english, {}, {}, [&ctx, command] { ctx.extension.Request(command); }, {}});
@@ -317,6 +312,7 @@ CabbirdStatusV1 BindHotkeys(Context& ctx, const CabbirdHostApiV1* host) {
     action("story.skip-guide", "action.skip-guide", "Skip current guide", story_extension::SkipGuideOnce);
     action("tasks.begin", "task.advance", "Advance tracked target", story_extension::AdvanceTask);
     action("tasks.stop", "task.stop", "Stop task request", story_extension::StopTask);
+    action("tasks.accept", "task.accept", "Accept all available side quests", story_extension::AcceptSideQuests);
     action("tasks.rescue", "task.rescue", "Recover task objects", story_extension::RescueTask);
     action("tasks.find-position", "task.find", "Find tracked target", story_extension::FindTask);
     action("tasks.teleport", "task.teleport", "Teleport to tracked target", story_extension::TeleportTask);
@@ -489,7 +485,7 @@ bool ReadFlag(Context& ctx, std::uintptr_t section, std::uint32_t offset, bool& 
     return true;
 }
 
-bool SyncAutomaticSkip(Context& ctx, bool requested) {
+bool SyncAutomaticSkip(Context& ctx, bool requested, bool ready) {
     auto& skip = ctx.skip;
     if (!requested) {
         skip.state = FeatureState::Disabled;
@@ -528,7 +524,7 @@ bool SyncAutomaticSkip(Context& ctx, bool requested) {
         skip.validated = true;
     }
     skip.state = FeatureState::Live;
-    if (now < skip.next_action_at) return false;
+    if (!ready || now < skip.next_action_at) return false;
     const auto manager = reinterpret_cast<ManagerFn>(skip.methods[static_cast<std::size_t>(SkipMethod::Manager)])(0);
     const auto page = manager ? reinterpret_cast<ManagerFn>(skip.methods[static_cast<std::size_t>(SkipMethod::Page)])(0) : 0;
     if (!page) return false;
@@ -658,9 +654,8 @@ bool CABBIRD_CALL SkipPermissionDetour(std::uintptr_t method_info) noexcept {
         const CallbackLease lease(*ctx, binding.hook);
         if (!lease) return original(method_info);
         const bool base = original(method_info);
-        const bool unlock_allowed = ctx->unlock_requested.load(std::memory_order_acquire) && !ctx->extension.GuardBlocksUnlock();
         const bool requested = ctx->running.load(std::memory_order_acquire) &&
-            (unlock_allowed || ctx->transient_skip_requested.load(std::memory_order_acquire)) &&
+            (ctx->unlock_requested.load(std::memory_order_acquire) || ctx->transient_skip_requested.load(std::memory_order_acquire)) &&
             ctx->game_thread.load(std::memory_order_relaxed) == GetCurrentThreadId();
         return base || requested;
     } catch (...) { return false; }
@@ -867,10 +862,12 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         PublishIntent(ctx, ctx.effective);
         ctx.game_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
         ctx.extension.Update();
-        const bool transient_skip = ctx.extension.WantsSkip();
-        ctx.transient_skip_requested = transient_skip;
+        const bool forced_skip = ctx.extension.WantsSkip();
+        const bool bulk_skip = ctx.extension.BulkActive();
+        const bool skip_ready = forced_skip || ctx.extension.AutoSkipReady();
+        ctx.transient_skip_requested = forced_skip || (bulk_skip && skip_ready);
         struct EndTransientSkip { std::atomic<bool>& value; ~EndTransientSkip() { value = false; } } transient{ctx.transient_skip_requested};
-        SyncHook(ctx, static_cast<std::size_t>(Feature::Skip), ctx.unlock_requested.load(std::memory_order_acquire) || transient_skip);
+        SyncHook(ctx, static_cast<std::size_t>(Feature::Skip), ctx.unlock_requested.load(std::memory_order_acquire) || forced_skip || bulk_skip);
         SyncHook(ctx, static_cast<std::size_t>(Feature::Auto), ctx.auto_requested.load(std::memory_order_acquire));
         const bool speed_requested = ctx.speed_requested.load(std::memory_order_acquire);
         auto& speed_binding = ctx.bindings[static_cast<std::size_t>(Feature::Speed)];
@@ -880,8 +877,8 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             const auto status = ApplySpeed(ctx, !speed_requested);
             if (!Succeeded(status)) ctx.speed.state = speed_requested ? SpeedState::Unavailable : SpeedState::RestoreFailed;
         }
-        const bool auto_skip_allowed = ctx.skip_requested.load(std::memory_order_acquire) && !ctx.extension.GuardBlocksAutoSkip();
-        const bool skipped = SyncAutomaticSkip(ctx, auto_skip_allowed || transient_skip);
+        const bool skip_enabled = ctx.skip_requested.load(std::memory_order_acquire) || forced_skip || bulk_skip;
+        const bool skipped = SyncAutomaticSkip(ctx, skip_enabled, skip_ready);
         ctx.extension.AfterSkip(skipped);
         ctx.transient_skip_requested = false;
         ReportFailures(ctx);
@@ -931,11 +928,6 @@ void DrawStorySettings(Context& ctx, const CabbirdUiServiceV1* ui) {
     int skip_guide = settings.skip_guide;
     if (ui->checkbox(ui->user, StringView(ctx.localizer.Text("settings.skip-guide", "Automatically skip active guides")), &skip_guide)) {
         settings.skip_guide = skip_guide != 0;
-        changed = true;
-    }
-    int safe_guard = settings.safe_guard;
-    if (ui->checkbox(ui->user, StringView(ctx.localizer.Text("settings.safe-guard", "Safe-skip guard")), &safe_guard)) {
-        settings.safe_guard = safe_guard != 0;
         changed = true;
     }
     if (ui->checkbox(ui->user, StringView(ctx.localizer.Text("settings.speed-enabled", "Override story playback speed")), &speed_enabled)) {

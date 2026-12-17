@@ -5,7 +5,7 @@
   "description": "Buys the selected goods from the home and Uni NPC shops.",
   "author": "Cabbird / Compeador",
   "license": "AGPL-3.0-only",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "entry": "plugin.dll",
   "api": { "major": 1, "minMinor": 0, "maxMinor": 0 },
   "games": ["ap"],

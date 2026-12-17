@@ -51,11 +51,13 @@ struct Settings final {
     int tab{Home};
     std::vector<std::int32_t> goods;
     std::uint32_t keep_home{kDefaultKeep}, keep_uni{kDefaultKeep};  // currency reserve per tab
+    bool buy_on_login{};
     bool operator==(const Settings&) const = default;
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, tab, goods, keep_home, keep_uni)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, tab, goods, keep_home, keep_uni, buy_on_login)
 Json Schema() {
     return ObjectSchema({{"tab", {{"type", "integer"}, {"minimum", 0}, {"maximum", 1}}},
+        {"buy_on_login", {{"type", "boolean"}}},
         {"goods", {{"type", "array"}, {"maxItems", kMaxSelected}, {"uniqueItems", true},
             {"items", {{"type", "integer"}, {"minimum", 1}}}}},
         {"keep_home", {{"type", "integer"}, {"minimum", 0}, {"maximum", kMaxKeep}}},
@@ -95,6 +97,8 @@ struct Context final {
     Settings settings;
     std::vector<Shop> catalog;
     bool buying{};
+    bool login_handled{};
+    Clock::time_point next_login_check{};
     Counters counters;
     std::array<std::string, 2> currency_names;          // per Tab, from TDCurrencyTable
     std::array<std::optional<double>, 2> balances;      // per Tab, from the Lua player store
@@ -225,7 +229,12 @@ public:
     double Stock(std::int32_t shop, std::int32_t goods) {
         return First(v.CallMethod(shop_, "getStock", {v.Box<std::int32_t>(shop), v.Box<std::int32_t>(goods)}));
     }
-    double Balance(std::int32_t currency) { return First(v.CallMethod(player_, "getCurrencyNum", {v.Box<std::int32_t>(currency)})); }
+    double Balance(std::int32_t currency, bool require_ready = false) {
+        const auto result = v.CallMethod(player_, "getCurrencyNum", {v.Box<std::int32_t>(currency)});
+        if (require_ready)
+            native::Require(!result.empty() && result.front(), "Waiting for player currency");
+        return First(result);
+    }
     void Purchase(std::int32_t shop, std::int32_t goods, std::int32_t times) {
         auto* line = v.NewTable();
         v.Set(line, "goods_id", v.Box<std::int32_t>(goods));
@@ -283,10 +292,40 @@ void Finish(Context& c, std::string_view reason) {
         std::to_string(counters.skipped) + " unprocessed " + std::to_string(counters.pending) + " in " + Ms(Clock::now() - began));
 }
 
-void BeginRun(Context& c) {
+bool LoginCheckDue(const Context& c, Clock::time_point now) {
+    return c.settings.buy_on_login && !c.buying && !c.start.load() && now >= c.settle_until &&
+        now >= c.next_login_check;
+}
+
+enum class PlayerState { Unknown, Offline, Ready };
+
+PlayerState ReadPlayerState(xlua::Values& values) {
+    auto* stores = values.Get(values.GetGlobal("L_StoreManager"), "_stores");
+    if (!values.IsTable(stores)) return PlayerState::Unknown;
+    auto* player = values.Get(stores, "L_PlayerStore");
+    if (!player) return PlayerState::Offline;
+    const auto info = values.CallMethod(player, "getPlayerBaseInfo");
+    if (info.empty() || !info.front()) return PlayerState::Offline;
+    if (!values.IsTable(info.front()) || !values.Get(info.front(), "home_lv")) return PlayerState::Unknown;
+    return PlayerState::Ready;
+}
+
+bool ShouldStartOnLogin(Context& c, PlayerState state) {
+    std::scoped_lock lock(c.mutex);
+    // Missing scene objects, a Lua error or a shop refresh alone never rearm purchases.
+    if (state == PlayerState::Offline) c.login_handled = false;
+    if (state != PlayerState::Ready) return false;
+    if (c.settings.goods.empty()) c.login_handled = true;
+    return c.settings.buy_on_login && !c.login_handled && !c.catalog.empty();
+}
+
+void BeginRun(Context& c, bool automatic = false) {
     std::vector<Job> jobs;
     {
         std::scoped_lock lock(c.mutex);
+        // Render may have disabled automation or requested a manual start during the game reads.
+        if (automatic && (!c.settings.buy_on_login || c.login_handled || c.start.load())) return;
+        c.login_handled = true;
         const std::set<std::int32_t> selected(c.settings.goods.begin(), c.settings.goods.end());
         for (const auto& shop : c.catalog)
             for (const auto& goods : shop.goods)
@@ -385,7 +424,16 @@ CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw, const CabbirdIl2CppApiV2* api) 
         if (!api) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         native::Runtime runtime(*api, &c.metadata);
         const auto now = Clock::now();
-        if (c.scan.exchange(false)) {
+        bool check_login;
+        bool retry_catalog;
+        {
+            std::scoped_lock lock(c.mutex);
+            check_login = LoginCheckDue(c, now);
+            retry_catalog = check_login && !c.login_handled && c.catalog.empty();
+            if (check_login)
+                c.next_login_check = now + std::chrono::seconds(c.login_handled ? 1 : 5);
+        }
+        if (c.scan.exchange(false) || retry_catalog) {
             CatalogStats stats;
             auto catalog = LoadCatalog(runtime, stats);
             Tables tables(runtime);
@@ -399,7 +447,13 @@ CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw, const CabbirdIl2CppApiV2* api) 
             c.catalog = std::move(catalog);
             c.currency_names = std::move(names);
         }
-        if (c.stop.exchange(false)) Finish(c, "stopped");
+        if (c.stop.exchange(false)) {
+            {
+                std::scoped_lock lock(c.mutex);
+                c.login_handled = true;
+            }
+            Finish(c, "stopped");
+        }
         if (c.start.load() && now < c.settle_until) {
             if (!c.start_deferred_logged) Info(c, "start waits " + Ms(c.settle_until - now) + " for the unconfirmed purchase");
             c.start_deferred_logged = true;
@@ -410,15 +464,19 @@ CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw, const CabbirdIl2CppApiV2* api) 
         bool buying;
         { std::scoped_lock lock(c.mutex); buying = c.buying; }
         const bool refresh = now >= c.next_balance && (buying || Visible(c, now));
-        if (!buying && !refresh) return Ok();
+        if (!buying && !refresh && !check_login) return Ok();
         if (refresh) c.next_balance = now + kBalanceRefresh;  // before Lua access, which throws outside the game
         xlua::Values values(runtime);
+        const bool auto_start = check_login && !buying && ShouldStartOnLogin(c, ReadPlayerState(values));
+        if (!buying && !refresh && !auto_start) return Ok();
         Store store(values);
-        if (refresh) {
-            const std::array<std::optional<double>, 2> balances{store.Balance(Currency(Home)), store.Balance(Currency(Uni))};
+        if (refresh || auto_start) {
+            const std::array<std::optional<double>, 2> balances{
+                store.Balance(Currency(Home), auto_start), store.Balance(Currency(Uni), auto_start)};
             std::scoped_lock lock(c.mutex);
             c.balances = balances;
         }
+        if (auto_start) BeginRun(c, true);
         if (buying) Step(c, store, now);
         return Ok();
     } catch (const std::exception& error) {
@@ -440,7 +498,10 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         if (now < c.next_tick) return;
         c.next_tick = now + kTick;
         bool idle;
-        { std::scoped_lock lock(c.mutex); idle = !c.buying; }
+        {
+            std::scoped_lock lock(c.mutex);
+            idle = !c.buying && !LoginCheckDue(c, now);
+        }
         const bool balance_due = now >= c.next_balance && Visible(c, now);
         if (idle && !c.start.load() && !c.stop.load() && !c.scan.load() && !balance_due) return;
         static_cast<void>(c.il2cpp->with_runtime_v2(c.il2cpp->user, GameTick, &c));
@@ -478,6 +539,12 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 if (ui->button_enabled(ui->user, StringView(c.text.Text("action.scan", "Scan")), 0, 0, !c.scan.load()))
                     c.scan.store(true);
             }
+        }
+        int buy_on_login = c.settings.buy_on_login;
+        if (ui->checkbox(ui->user, StringView(c.text.Text("settings.buy_on_login", "Buy on login")), &buy_on_login)) {
+            c.settings.buy_on_login = buy_on_login != 0;
+            c.login_handled = true;  // enabling in game takes effect on the next login
+            SaveSettings(c);
         }
         // Shop tab switch.
         const auto tab_button = [&](Tab tab, std::string label) {
@@ -617,6 +684,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.auto-shop"), StringView("Auto Shop"), StringView("Cabbird / Compeador"),
-        StringView("1.0.0"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("1.1.0"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

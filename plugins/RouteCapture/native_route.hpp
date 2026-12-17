@@ -43,14 +43,18 @@ class Engine final {
     // How old a finished scan may be for the route precheck to trust it instead of teleporting.
     static constexpr int kFreshSettle = 20;  // seconds a new map's first stop waits for kibo to load
     static constexpr auto kRowsFresh = std::chrono::seconds(5);
-    struct Row : Creature { int dex{-1}; double distance{}; bool rare{}; };
+    struct Row : Creature { int dex{-1}; double distance{}; bool rare{}; std::optional<float> hpPercent; };
     struct Point { Vec3 position{}; std::string name; int pet{}, id{}; bool live{}; };
     struct Flight {
         std::uint64_t token{}; Row row; std::uint32_t ball{};
         int world{};
         bool verifying{}; Clock::time_point verify_until{};
     };
-    struct Kill { Row row; int world{}, hits{}; bool weaken{}; float left{-1}; Clock::time_point progress{}; };
+    struct Kill {
+        Row row; int world{}, hits{}; bool weaken{};
+        float left{-1}; Clock::time_point progress{};
+        bool attacked{}; // hits also counts ticks spent travelling to the target.
+    };
     struct Round {
         std::vector<Vec3> stops; std::size_t index{};
         std::vector<bool> daily;   // BossKibo: the stop is a boss of the day, where every monster is a target
@@ -516,6 +520,7 @@ private:
     Json RowJson(const Row& row)const{
         Json result={{"name",row.name},{"uuid",std::to_string(row.uuid)},{"entityId",row.entityId},{"petId",row.petId},{"dist",row.distance},
             {"boss",row.boss},{"catchable",row.catchable},{"hp",row.hp},{"totalHp",row.totalHp},{"kind","creature"}};
+        if(row.hpPercent)result["hpPercent"]=*row.hpPercent;
         result["dex"]=row.dex>=0?Json(row.dex):Json(nullptr);return result;
     }
     static Object* Bag(Runtime& r){return r.Invoke(r.Method(kWorld,"get_BagMgr","Azur.Gameplay.PlayerModule.BagManager",{},true));}
@@ -583,6 +588,7 @@ private:
             if(scan_points_.size()<200)scan_points_.push_back({creature->position,creature->name,creature->petId,-creature->entityId,true});
             if(!in_range)continue;
             Row row;static_cast<Creature&>(row)=std::move(*creature);row.distance=std::sqrt(Squared(row.position,origin_));row.rare=Rare(r,row.petId);
+            row.hpPercent=cabbird::plugins::native_aura::Aura::RemainingPercent(r,data);
             if(RecordOnly(row,s)){Record(row);visited_.insert(row.uuid);}scan_rows_.push_back(std::move(row));
         }
         if(scan_index_<static_cast<std::size_t>(count))return;
@@ -703,9 +709,20 @@ private:
     // A kill is over. A boss with more than one HP bar looks dead between bars, so the boss build
     // keeps the entity in play and stays at the stop for bossLinger seconds to see it come back.
     void KillDone(const Row& row,const Settings& s,Clock::time_point now){
+        // row belongs to kill_, so finish using it before resetting the job.
+        bool linger=false;
+        if constexpr(route_capture::kBossKibo)linger=BossRow(row,s);
+        if(linger)linger_until_=now+std::chrono::seconds(std::clamp(s.bossLinger,0,60));
+        else visited_.insert(row.uuid);
         kill_.reset();next_scan_={};
-        if constexpr(route_capture::kBossKibo)if(BossRow(row,s)){linger_until_=now+std::chrono::seconds(std::clamp(s.bossLinger,0,60));return;}
-        visited_.insert(row.uuid);
+    }
+    static bool GoneAfterHit(Runtime& r,Object* handle,const Kill& job){
+        if(job.weaken||!job.attacked)return false;
+        // ReadCaptureCreature can also be empty for a replacement with the same entity ID.
+        auto* data=cabbird::plugins::native::CaptureData(r,handle);
+        if(data&&(!r.Is(data,r.Class("Lens.Gameplay.Modules.BigWorld.MonsterData"))||
+                  r.Read<std::uint64_t>(data,"UUID","System.UInt64")!=job.row.uuid))return false;
+        return cabbird::plugins::native_aura::Aura::IsDead(r,job.row.entityId);
     }
     std::string StartKill(const Row& row,const Settings& s,Clock::time_point now){
         kill_=Kill{row,world_,0,false};
@@ -715,9 +732,10 @@ private:
     std::string KillTick(Runtime& r,const Settings& s,Clock::time_point now){
         auto& job=*kill_;
         if(job.world!=world_||cabbird::plugins::native::CaptureWorldId(r)!=job.world){kill_.reset();kill_queue_.clear();return "idle";}
-        auto current=cabbird::plugins::native::ReadCaptureCreature(r,cabbird::plugins::native::CaptureHandleOf(r,job.row.entityId));
+        auto* handle=cabbird::plugins::native::CaptureHandleOf(r,job.row.entityId);
+        auto current=cabbird::plugins::native::ReadCaptureCreature(r,handle);
         if(!current||current->uuid!=job.row.uuid){
-            if(!current&&!job.weaken)CountKill(job.row.name);
+            if(!current&&GoneAfterHit(r,handle,job))CountKill(job.row.name);
             if(!job.weaken)KillDone(job.row,s,now);else{visited_.insert(job.row.uuid);kill_.reset();next_scan_={};}
             return "idle";
         }
@@ -729,8 +747,13 @@ private:
             target_=row;return Submit(r,s,row,now);
         }
         // Under the HP lock the boss build waits for the game to call it catchable, up to the hit limit below.
-        if(job.weaken&&!route_capture::kBossKibo&&current->totalHp>0&&100*current->hp/current->totalHp<=s.hpPercent){
-            visited_.insert(current->uuid);kill_.reset();return "ERR|"+T("lua.message_117","Target HP is below the weakening threshold but still not catchable; skipping");
+        if(job.weaken&&!route_capture::kBossKibo){
+            const auto percent=cabbird::plugins::native_aura::Aura::RemainingPercent(r,cabbird::plugins::native::CaptureData(r,handle));
+            if(!percent||*percent<=s.hpPercent){
+                visited_.insert(current->uuid);kill_.reset();
+                if(!percent)return "ERR|"+T("status.hp_unavailable","Cannot verify target HP. Skipping weakening.");
+                return "ERR|"+T("lua.message_117","Target HP is below the weakening threshold but still not catchable; skipping");
+            }
         }
         if constexpr(route_capture::kBossKibo){
             // A boss takes long: give up only once its HP has not fallen for bossStall seconds.
@@ -751,6 +774,7 @@ private:
         const bool rare=job.weaken||(route_capture::kBossKibo&&job.row.rare);
         const auto result=aura_.HitTarget(r.Api(),job.row.entityId,job.row.uuid,rare,static_cast<std::uint32_t>(hits),locked);
         cabbird::plugins::native::Require(result.error.empty(),result.error);
+        if(result.hits)job.attacked=true;
         if(result.kills){CountKill(job.row.name);KillDone(job.row,s,now);return "idle";}
         return "busy|"+F("lua.message_072","Killing {0} (attempt {1})",{job.row.name,std::to_string(job.hits)});
     }

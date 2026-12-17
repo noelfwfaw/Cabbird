@@ -111,9 +111,21 @@ private:
         });
     }
     void Exploration() {
-        auto* levels = Template("getExploreLevelTpl"); auto* cities = Template("getWorldCityTpl");
-        auto* store = v.Global("L_WorldExploreStore"); bool managed = !store;
+        auto* store = v.Global("L_WorldExploreStore"); const bool managed = !store;
         if (!store) store = v.Static("Lens.Gameplay.UI.worldExplore.WorldExploreStore", "GetStore");
+        // The Lua city table can have no enumerable keys even when the managed
+        // store has progress. Use the same level and claimed list as ExplorationTools.
+        if (managed && Has(store, "GetExploreAllInfo")) {
+            for (auto* info : v.Items(v.Call(store, "GetExploreAllInfo"))) Each([&] {
+                const int scene = N(info, "mapId"), level = N(info, "lv");
+                if (scene <= 0 || level <= 0) return;
+                auto* claimed = v.Get(info, "rewards");
+                if (claimed && v.Items(claimed).size() < static_cast<std::size_t>(level))
+                    Request(store, "ReqWorldExploreReward", {I(scene), nullptr});
+            });
+            return;
+        }
+        auto* levels = Template("getExploreLevelTpl"); auto* cities = Template("getWorldCityTpl");
         for (auto* key : v.Keys(v.Get(cities, "data"))) Each([&] {
             const int scene = v.Int(key); if (scene <= 0) return;
             auto* info = v.Call(store, managed ? "GetExploreInfo" : "getExploreInfo", {I(scene)}); const int level = N(info, "lv"); if (level <= 0) return;

@@ -75,7 +75,7 @@ Game=ap
 | `[Performance] UpdateSlowMilliseconds` / `DrawSlowMilliseconds` | 回调慢调用阈值（界面里显示为 Update 2 ms / Draw 4 ms 预算） |
 | `[Performance] EntitySnapshotTickInterval` | **实体走查**每多少 tick 重建一次实体集合，1 = 每 tick，默认 `1`。走查真正贵的是「读一个实体的世界坐标」：走 `il2cpp_runtime_invoke` 实测约 1.29 ms/次（158791 µs / 123370 次），~80 个实体就是 ~106 ms/tick；现在坐标改走**直接调用编译体**（调用约定从本 build 的机器码里读出，调用前逐字节校验 profile 记录的 prologue），因此**坐标和 box 每 tick 都是新的**，这个值只剩下「实体集合 / 名称 / 分类的重建频率」这一层含义——调大它只会让新刷出的实体最多晚 `interval-1` 个 tick 进列表。只有直接调用被拒绝时（profile 缺失 / prologue 不匹配 / 调用出错 / 与反射结果不一致），适配器才会把它下限抬到 `8`，那时代价回到 ~1.29 ms/实体；拒绝原因在状态文档的 `directPosition` 字段里，逐次代价在 `directPositionMicros`/`directPositionReads`（对照反射路径的 `positionMicros`/`positionReads`）里。ESP 启动后的第一次走查、以及场景失效后的恢复走查都不受它限制 |
 | `[Performance] DirectPositionCall` | **实体走查是否可以直接调用 `UnityEngine.Transform::get_position` 的编译体**，默认 `1`（开）。这是移植版里唯一一处会**调用**游戏代码而不是读它的地方；关掉（`0`）后坐标回到 `il2cpp_runtime_invoke` 反射路线，代价约 1.29 ms/实体，此时上面的采样间隔会被下限抬到 `8`。直接调用不是凭信任使用的：调用前从活进程重读该函数前 24 字节与 profile 比对、跨调用对托管对象打 canary、返回值必须与反射结果一致，任何一条不过就**永久拒绝**该路径并把原因写进状态文档的 `directPosition` 字段；调用若触发访问违例会被 SEH 捕获（映射进游戏的宿主 DLL 已用 `RtlAddFunctionTable` 注册 `.pdata`），累计 8 次后同样永久回退。留这个开关是为了让「崩溃是不是这条快路径造成的」能用一行配置回答，而不必改代码重编译 |
-| `[Performance] PlayerSnapshotTickInterval` | 玩家快照的采样间隔，默认 `1`；首次出现消费者时立即采样，随后按间隔更新。玩家 getter、字段与类型解析按 adapter generation 缓存 |
+| `[Performance] PlayerSnapshotTickInterval` | 玩家快照的采样间隔，单位为 Game tick，默认 `1`。首次请求或读到超过 250 ms 的旧快照时，下一个 Game tick 会优先采样，无需等满间隔。玩家 getter、字段与类型解析按 adapter generation 缓存 |
 | 旧 `[Performance] ActorSnapshotTickInterval` | 已移除。Unity 的实体集合由 `EntitySnapshotTickInterval` 控制，读取旧键时记录配置诊断 |
 | `[Profiles] Game` | 目标游戏 id，本作是 **`ap`**（AzurPromilia） |
 

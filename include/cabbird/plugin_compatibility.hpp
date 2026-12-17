@@ -36,6 +36,7 @@ enum class PluginCompatibilityIssueCode : std::uint16_t {
     ApiMajorMismatch = 0x1001,
     ApiMinorBelowMinimum = 0x1002,
     ApiMinorAboveMaximum = 0x1003,
+    HostPolicyDenied = 0x1004,
     CurrentGameUnknown = 0x1101,
     GameMismatch = 0x1102,
     CurrentBuildUnknown = 0x1103,

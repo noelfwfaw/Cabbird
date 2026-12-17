@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "id": "cabbird.damage-replay",
   "name": "Damage Multiplier",
-  "description": "Replays damage through validated game-owned execution with individual switches for you and two co-op players.",
+  "description": "Replays only local-player damage through validated game-owned execution.",
   "author": "Cabbird",
   "license": "AGPL-3.0-only",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "entry": "plugin.dll",
   "api": {
     "major": 1,

@@ -3,6 +3,7 @@
 #include "cabbird/plugin_support/native_reply.hpp"
 #include "cabbird/sdk/services/unity.h"
 #include <algorithm>
+#include <map>
 #include <set>
 #include <tuple>
 
@@ -13,25 +14,104 @@ struct Vec3 { float x{}, y{}, z{}; };
 struct Target { int task{}, node{}, index{}; };
 struct Progress { bool finished{}, complete{}, found{}; int node{}; std::uint64_t condition{}; std::string text; };
 struct Request { std::string method{"ReqDoTaskIndexStep"}; int event{}, argument{}, count{}, scene{}, object{}; };
+// The HUD can merge several conditions into one progress counter. Keep the
+// original info for its text, but select and wait on each actual index.
+struct Objective { Object* info{}; int index{}; std::uint64_t condition{}; bool complete{}, optional{}; };
+inline std::vector<Objective> Objectives(game::Values& v, Object* manager, int task, int node,
+                                         const std::vector<Object*>& conditions) {
+    std::vector<Objective> result;
+    for (auto* info : v.Items(v.Call(manager, "GetNodeInfoParam", {v.Box(task), v.Box(node)}))) {
+        result.push_back({info, v.Int(v.Get(info, "index")), v.Id(v.Get(info, "conditionInfoId")),
+                          v.Bool(v.Get(info, "isComplate")), v.Bool(v.Get(info, "isUnneed"))});
+    }
+    if (result.empty() || conditions.size() <= result.size()) return result;
+    for (std::size_t i{}; i < result.size(); ++i) {
+        const auto row = result[i];
+        if (!row.condition ||
+            std::count_if(result.begin(), result.end(), [&](const auto& other) { return row.condition == other.condition; }) != 1) continue;
+        // A single counter can also cover different condition IDs (e.g. a
+        // patrol). Only broaden the group if it covers the entire node.
+        const bool whole = result.size() == 1 && v.Bool(v.Get(row.info, "mergeTarget")) &&
+            v.Int(v.Get(row.info, "mergeTargetCount")) == static_cast<int>(conditions.size());
+        std::map<int, std::uint64_t> indices;
+        for (auto* data : conditions) {
+            const auto id = v.Id(v.Get(data, "conditionInfoId"));
+            if (id && (whole || id == row.condition) && v.Bool(v.Get(data, "mergeTarget")))
+                indices.emplace(v.Int(v.Get(data, "index")), id);
+        }
+        if (indices.size() < 2 || !indices.contains(row.index) || indices.at(row.index) != row.condition ||
+            (whole && indices.size() != conditions.size())) continue;
+        // The last interaction can start a story and retire the active node.
+        // Keep its member indices while the HUD still reports a full counter.
+        std::vector<Objective> members;
+        if (row.complete) {
+            const auto count = static_cast<int>(indices.size());
+            if (!v.Bool(v.Get(row.info, "mergeTarget")) || v.Int(v.Get(row.info, "mergeTargetCount")) != count ||
+                v.Int(v.Get(row.info, "mergeTargetFinish")) != count) continue;
+            for (const auto& [index, id] : indices)
+                members.push_back({row.info, index, id, true, row.optional});
+        } else {
+            // Use flags from a single active node. Never combine partial snapshots.
+            for (auto* handle : v.Items(v.Path(manager, {"m_taskCore", "m_baseHandleList"}))) {
+                if (!v.r.Is(handle, v.r.Class("Azur.Gameplay.Task.TaskDataHandler"))) continue;
+                auto* active = v.Get(handle, "m_taskActiveDic");
+                if (!active || !v.Bool(v.Call(active, "ContainsKey", {v.Box(task)}))) continue;
+                for (auto* current : v.Items(v.Get(v.Index(active, v.Box(task)), "m_taskNodeList"))) {
+                    if (v.Bool(v.Get(current, "isComplate")) || v.Int(v.Get(current, "taskId")) != task ||
+                        !v.r.Is(current, v.r.Class("Azur.Gameplay.Task.TaskConditionNode")) ||
+                        v.Int(v.Get(current, "nodeId")) != node) continue;
+                    auto pending = indices;
+                    members.clear();
+                    for (auto* entity : v.Items(v.Get(current, "conditionEntities"))) {
+                        auto* data = v.Get(entity, "m_taskContent");
+                        if (!data) continue;
+                        const int index = v.Int(v.Get(data, "index"));
+                        const auto id = v.Id(v.Get(data, "conditionInfoId"));
+                        const auto match = pending.find(index);
+                        if (match == pending.end() || match->second != id) continue;
+                        auto* complete = v.Get(entity, "m_isComplate");
+                        if (!complete) continue;
+                        members.push_back({row.info, index, id, v.Bool(complete), row.optional});
+                        pending.erase(match);
+                    }
+                    if (pending.empty()) break;
+                }
+                break;
+            }
+        }
+        if (members.size() != indices.size()) continue;
+        std::sort(members.begin(), members.end(), [](auto& a, auto& b) { return a.index < b.index; });
+        result[i] = members.front();
+        result.insert(result.begin() + i + 1, members.begin() + 1, members.end());
+        i += members.size() - 1;
+    }
+    return result;
+}
 class Actions final {
 public:
     bool Pending() const noexcept { return active_; }
+    int PendingId() const noexcept { return active_ ? target_.task : 0; }
+    bool Owns(const CabbirdUnityPlayerSnapshotV1& player) const noexcept {
+        return active_ && player.generation == epoch_ && player.entity_id == player_;
+    }
     void Stop(n::Runtime& r) noexcept { active_ = false; inbox_.Reset(r); points_.clear(); transfer_ = 0; point_ = 0; moving_ = false; }
     bool Release(const CabbirdIl2CppServiceV2* service) noexcept { return inbox_.Release(service); }
-    void Start(game::Values& v, const CabbirdUnityPlayerTeleportServiceV1* teleport, const CabbirdUnityPlayerSnapshotV1& player, std::uint64_t now, bool safe_guard = true) {
+    void Start(game::Values& v, const CabbirdUnityPlayerTeleportServiceV1* teleport, const CabbirdUnityPlayerSnapshotV1& player, std::uint64_t now) {
         if (active_) return;
         const auto epoch = player.generation; player_ = player.entity_id;
-        Stop(v.r); target_ = Resolve(v, true); auto* manager = Manager(v); auto* node = Node(v, manager, target_.task, target_.node);
+        Stop(v.r); target_ = Resolve(v); auto* manager = Manager(v); auto* node = Node(v, manager, target_.task, target_.node);
         auto conditions = v.Items(v.Get(node, "conditionList")); n::Require(!conditions.empty(), "Advance this node through dialogue or manually");
-        if (safe_guard && !v.Items(v.Get(node, "beforActionList")).empty()) {
-            auto* store = v.Store("Lens.Gameplay.UI.TaskStore");
-            if (!v.Bool(v.Call(store, "GetTaskNodeBeforIsFinish", {v.Box(target_.task), v.Box(target_.node)}))) {
-                v.Call(store, "ReqTaskClientBeforeSave", {v.Box(target_.task), v.Box(target_.node), nullptr});
+        try {
+            if (!v.Items(v.Get(node, "beforActionList")).empty()) {
+                auto* store = v.Store("Lens.Gameplay.UI.TaskStore");
+                if (!v.Bool(v.Call(store, "GetTaskNodeBeforIsFinish", {v.Box(target_.task), v.Box(target_.node)}))) {
+                    v.Call(store, "ReqTaskClientBeforeSave", {v.Box(target_.task), v.Box(target_.node), nullptr});
+                }
             }
-        }
+        } catch (...) {}
         struct Candidate { int index{}, rank{}; }; std::vector<Candidate> order;
-        for (auto* info : v.Items(v.Call(manager, "GetNodeInfoParam", {v.Box(target_.task), v.Box(target_.node)})))
-            order.push_back({v.Int(v.Get(info, "index")), (v.Bool(v.Get(info, "isComplate")) ? 2 : 0) + (v.Bool(v.Get(info, "isUnneed")) ? 1 : 0)});
+        for (const auto& row : Objectives(v, manager, target_.task, target_.node, conditions))
+            order.push_back({row.index, (row.complete ? 2 : 0) + (row.optional ? 1 : 0)});
         std::sort(order.begin(), order.end(), [](auto a, auto b) { return std::tie(a.rank, a.index) < std::tie(b.rank, b.index); });
         std::string reason = "Node targets are already complete";
         for (const auto candidate : order) {
@@ -75,11 +155,16 @@ public:
         } catch (...) { Stop(v.r); throw; }
     }
     std::array<double, 3> Position(game::Values& v) {
-        const auto target = Resolve(v, false); auto* manager = Manager(v);
+        const auto target = Resolve(v); auto* manager = Manager(v);
         std::vector<int> indices;
-        for (int pass{}; pass < 2; ++pass) for (auto* info : v.Items(v.Call(manager, "GetNodeInfoParam", {v.Box(target.task), v.Box(target.node)}))) {
-            const int index = v.Int(v.Get(info, "index"));
-            if ((pass || !v.Bool(v.Get(info, "isComplate"))) && std::find(indices.begin(), indices.end(), index) == indices.end()) indices.push_back(index);
+        // Navigation and advancement must agree about which point remains.
+        std::vector<Object*> conditions;
+        try { conditions = v.Items(v.Get(Node(v, manager, target.task, target.node), "conditionList")); }
+        catch (const std::exception&) {} // A trace may be available before metadata has loaded.
+        const auto rows = Objectives(v, manager, target.task, target.node, conditions);
+        for (int pass{}; pass < 2; ++pass) for (const auto& row : rows) {
+            if ((pass || !row.complete) && std::find(indices.begin(), indices.end(), row.index) == indices.end())
+                indices.push_back(row.index);
         }
         if (std::find(indices.begin(), indices.end(), 0) == indices.end()) indices.push_back(0);
         const auto tracePosition = [&](Object* trace) -> std::optional<std::array<double, 3>> {
@@ -113,105 +198,6 @@ public:
             if (auto point = fromId(v.Get(condition, "npcId"))) return *point;
         }
         throw std::runtime_error("Tracked task has no valid position in this scene");
-    }
-    bool IsSensitiveTransitionNode(game::Values& v, int& out_task, int& out_node) {
-        out_task = 0;
-        out_node = 0;
-        try {
-            if (auto* dungeon = v.Static(kWorld, "get_DungeonMgr");
-                dungeon && v.Bool(v.Call(dungeon, "CheckIsDungeonScene"))) {
-                return true;
-            }
-        } catch (...) {
-        }
-        try {
-            auto* manager = v.Static(kWorld, "get_TaskMgr");
-            if (!manager) return false;
-            const auto check_task = [&](int id) {
-                if (id <= 0 || v.Bool(v.Call(manager, "IsFinishTask", {v.Box(id)}))) return false;
-                const int node_id = v.Int(v.Call(manager, "GetExcuteNode", {v.Box(id)}));
-                if (node_id <= 0) return false;
-                auto* metadata = v.Call(manager, "TryGetLoadedTaskMetadata", {v.Box(id)});
-                if (!metadata) return false;
-                auto* node = v.Static("Azur.Gameplay.Task.TaskHelper", "GetTaskBaseNodeData", {metadata, v.Box(node_id)});
-                if (!node) return false;
-                try {
-                    if (!v.Items(v.Get(node, "beforActionList")).empty()) {
-                        auto* store = v.Store("Lens.Gameplay.UI.TaskStore");
-                        if (!v.Bool(v.Call(store, "GetTaskNodeBeforIsFinish", {v.Box(id), v.Box(node_id)}))) {
-                            out_task = id;
-                            out_node = node_id;
-                            return true;
-                        }
-                    }
-                } catch (...) {}
-                for (auto list_field : {"afterActionList", "taskCondAfterActionList"}) {
-                    try {
-                        if (!v.Items(v.Get(node, list_field)).empty()) {
-                            out_task = id;
-                            out_node = node_id;
-                            return true;
-                        }
-                    } catch (...) {}
-                }
-                std::set<int> incomplete_indices;
-                try {
-                    for (auto* info : v.Items(v.Call(manager, "GetNodeInfoParam", {v.Box(id), v.Box(node_id)}))) {
-                        if (!v.Bool(v.Get(info, "isComplate"))) {
-                            incomplete_indices.insert(v.Int(v.Get(info, "index")));
-                        }
-                    }
-                } catch (...) {
-                    incomplete_indices.clear();
-                }
-                std::vector<Object*> conditions;
-                try {
-                    conditions = v.Items(v.Get(node, "conditionList"));
-                } catch (...) {
-                    return false;
-                }
-                for (auto* condition : conditions) {
-                    try {
-                        if (!incomplete_indices.empty()) {
-                            try {
-                                const int index = v.Int(v.Get(condition, "index"));
-                                if (!incomplete_indices.contains(index)) continue;
-                            } catch (...) {}
-                        }
-                        const auto type = ShortType(v, condition);
-                        if (type == "TaskCondEntityStatusData" ||
-                            type == "TaskCondCompletePlayableData" ||
-                            type == "TaskCondPlayableStepData" ||
-                            type == "TaskCondPlayableIsFinishData" ||
-                            type == "TaskCondWorldUnitVirtualStateData" ||
-                            type == "TaskCondDungeonData") {
-                            out_task = id;
-                            out_node = node_id;
-                            return true;
-                        }
-                    } catch (...) {}
-                }
-                return false;
-            };
-            int trace_id{};
-            try {
-                trace_id = v.Int(v.Call(manager, "GetTraceTaskId"));
-                if (check_task(trace_id)) return true;
-            } catch (...) {}
-            try {
-                const auto ids = v.Items(v.Call(manager, "GetTaskExecuteTaskId", {v.Box(false)}));
-                const std::size_t limit = (std::min)(ids.size(), std::size_t{8});
-                for (std::size_t i{}; i < limit; ++i) {
-                    try {
-                        const int id = v.Int(ids[i]);
-                        if (id == trace_id) continue;
-                        if (check_task(id)) return true;
-                    } catch (...) {}
-                }
-            } catch (...) {}
-        } catch (...) {
-        }
-        return false;
     }
 
     void Rescue(game::Values& v, std::vector<std::string>* diagnostics = nullptr) {
@@ -337,18 +323,21 @@ private:
     static int World(game::Values& v) { return v.Int(v.Call(v.Static(kWorld, "get_proxyCenter"), "get_curWorldId")); }
     static std::string ShortType(game::Values& v, Object* object) { auto name = n::Canonical(v.r.TypeName(object)); return name.substr(name.rfind('.') + 1); }
     static Object* Node(game::Values& v, Object* manager, int task, int node) { auto* metadata = v.Call(manager, "TryGetLoadedTaskMetadata", {v.Box(task)}); n::Require(metadata != nullptr, "Task metadata has not loaded"); auto* result = v.Static("Azur.Gameplay.Task.TaskHelper", "GetTaskBaseNodeData", {metadata, v.Box(node)}); n::Require(result != nullptr, "Task node is unavailable"); return result; }
-    static Target Resolve(game::Values& v, bool strict) {
+    static Target Resolve(game::Values& v) {
         auto* manager = Manager(v); int id = v.Int(v.Call(manager, "GetTraceTaskId"));
         if (id <= 0 || v.Bool(v.Call(manager, "IsFinishTask", {v.Box(id)})) || v.Int(v.Call(manager, "GetExcuteNode", {v.Box(id)})) <= 0) {
-            const auto ids = v.Items(v.Call(manager, "GetTaskExecuteTaskId", {v.Box(false)})); n::Require(!ids.empty(), "No active task"); n::Require(!strict || ids.size() == 1, "Track the desired task in the game first"); id = v.Int(ids.front());
+            const auto ids = v.Items(v.Call(manager, "GetTaskExecuteTaskId", {v.Box(false)})); n::Require(!ids.empty(), "No active task"); n::Require(ids.size() == 1, "Track the desired task in the game first"); id = v.Int(ids.front());
         }
         const int node = v.Int(v.Call(manager, "GetExcuteNode", {v.Box(id)})); n::Require(id > 0 && node > 0, "Current task target has not loaded"); return {id, node, 0};
     }
     static Progress Read(game::Values& v, Target target) {
         auto* manager = Manager(v); Progress progress; progress.finished = v.Bool(v.Call(manager, "IsFinishTask", {v.Box(target.task)})); progress.node = v.Int(v.Call(manager, "GetExcuteNode", {v.Box(target.task)}));
-        if (progress.finished) return progress;
-        for (auto* info : v.Items(v.Call(manager, "GetNodeInfoParam", {v.Box(target.task), v.Box(target.node)}))) if (v.Int(v.Get(info, "index")) == target.index) {
-            progress.found = true; progress.complete = v.Bool(v.Get(info, "isComplate")); progress.condition = v.Id(v.Get(info, "conditionInfoId"));
+        if (progress.finished || progress.node != target.node) return progress;
+        auto* node = Node(v, manager, target.task, target.node);
+        for (const auto& row : Objectives(v, manager, target.task, target.node, v.Items(v.Get(node, "conditionList")))) {
+            if (row.index != target.index) continue;
+            auto* info = row.info;
+            progress.found = true; progress.complete = row.complete; progress.condition = row.condition;
             try { progress.text = v.Text(v.Call(v.Call(manager, "GetTaskUIModule"), "GetTaskNodeTargetText", {info, v.Box(true)})); }
             catch (const std::exception&) {} // Optional target text is used only for transfer-point recognition.
             break;

@@ -1,5 +1,18 @@
 # Runtime, tools, SDK and symbols release components and redistribution notices.
 
+foreach(cabbird_cleanup_component IN ITEMS GameRuntime PluginRuntime)
+    set(cabbird_cleanup_options)
+    if(cabbird_cleanup_component STREQUAL "PluginRuntime")
+        set(cabbird_cleanup_options EXCLUDE_FROM_ALL)
+    endif()
+    install(CODE "
+        execute_process(COMMAND \"${CMAKE_COMMAND}\"
+            \"-DCABBIRD_PLUGIN_ROOT=\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/Cabbird/plugins\"
+            -P \"${CMAKE_CURRENT_LIST_DIR}/RemoveRetiredPluginPackages.cmake\"
+            COMMAND_ERROR_IS_FATAL ANY)
+        " COMPONENT ${cabbird_cleanup_component} ${cabbird_cleanup_options})
+endforeach()
+
 install(TARGETS cabbird_launcher
     RUNTIME DESTINATION . COMPONENT GameRuntime)
 

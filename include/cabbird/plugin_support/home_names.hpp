@@ -1,6 +1,6 @@
 #pragma once
 
-// Chinese names for home items, eggs and recipes, keyed by game id. The game's own names follow the
+// Shared Chinese names for home items, eggs and recipes, keyed by game id. The game's own names follow the
 // client language, so a Japanese client shows Japanese names; when the plugin UI is Chinese these
 // names replace them. assets/names.json: {"zh-CN"|"zh-TW": {"item"|"egg"|"recipe": {id: name}}}.
 #include <nlohmann/json.hpp>
@@ -18,12 +18,14 @@ enum Kind { Item, Egg, Recipe, KindCount };
 
 class Names {
 public:
-    void Load(const std::filesystem::path& file) {
+    bool Load(const std::filesystem::path& file) {
         for (auto& language : tables_) for (auto& table : language) table.clear();
         std::ifstream input(file, std::ios::binary);
+        if (!input) return false;
         const auto document = nlohmann::json::parse(input, nullptr, false);
-        if (!document.is_object()) return;
+        if (!document.is_object()) return false;
         constexpr std::array<const char*, KindCount> kinds{"item", "egg", "recipe"};
+        std::size_t loaded{};
         for (std::size_t language = 0; language < kLanguages.size(); ++language) {
             const auto found = document.find(kLanguages[language]);
             if (found == document.end() || !found->is_object()) continue;
@@ -33,11 +35,14 @@ public:
                 for (const auto& [id, name] : table->items()) {
                     int key{};
                     const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), key);
-                    if (error == std::errc{} && end == id.data() + id.size() && name.is_string())
+                    if (error == std::errc{} && end == id.data() + id.size() && name.is_string()) {
                         tables_[language][kind][key] = name.get<std::string>();
+                        ++loaded;
+                    }
                 }
             }
         }
+        return loaded != 0;
     }
     void SetLocale(std::string_view locale) {
         int language = -1;

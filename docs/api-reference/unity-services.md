@@ -146,7 +146,7 @@ IL2CPP、只读元数据和 Game 停止清理使用下文列出的独立头文�
 
 | 入口 | 说明 |
 |---|---|
-| `snapshot(user, CabbirdUnityPlayerSnapshotV1*)` | 便宜、只读、非阻塞；Render 与 Game 域都可调用。没有活体玩家时 `NOT_FOUND` 并清零快照——**清零意味着「没有人」，永远不是「原点」** |
+| `snapshot(user, CabbirdUnityPlayerSnapshotV1*)` | 便宜、只读、非阻塞；Render 与 Game 域都可调用。没有活体玩家或快照过期时返回 `NOT_FOUND`，清空有效标志、实体 ID 和坐标。**清零表示没有可用读数，不能当作原点** |
 | `write_position(user, const CabbirdUnityPlayerWriteRequestV1*)` | 见下。**每次调用都检查 `unity-player-teleport`**，缺了就返回 `PERMISSION_DENIED` |
 | `write_state(user, CabbirdUnityPlayerWriteResultV1*)` | 最近一次**已应用**请求的判决；本会话还没应用过则 `NOT_FOUND`。同样按调用检查 `unity-player-teleport` |
 
@@ -164,7 +164,10 @@ IL2CPP、只读元数据和 Game 停止清理使用下文列出的独立头文�
 > 要写玩家，请申请 `cabbird.unity.player-teleport` + `unity-player-teleport` 并使用第 6 节的表
 > （随包的 `plugins/PlayerTeleport` 就是这么做的）；这两个入口是给按旧结构编译的插件留的兼容路径。
 
-`CabbirdUnityPlayerFlagsV1`：`VALID`（本生命周期内读到过活体玩家）、`HAS_BOUNDS`、
+Game 域成功发布玩家快照后，读数最多保留 250 ms。轮询只会请求继续采样，无法延长已有读数的有效期。
+过期后，调用方可以从 `reason` 了解原因，等下一次 Game tick 更新后再读。
+
+`CabbirdUnityPlayerFlagsV1`：`VALID`（当前快照有可用的活体玩家读数）、`HAS_BOUNDS`、
 `IDENTITY_PROXIMITY`（仅在置位时表示该读数使用相机距离启发式；不能假定所有绑定都采用此方式）。
 
 `CabbirdUnityPlayerSnapshotV1`：`generation`（身份/场景生命周期 epoch，换角色也会递增；不是地图 ID，与实体快照修订号无关）、

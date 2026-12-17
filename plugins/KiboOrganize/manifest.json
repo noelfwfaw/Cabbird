@@ -1,9 +1,9 @@
 {
   "schemaVersion": 2,
-  "id": "cabbird.appearance-tools",
-  "name": "Appearance Tools",
-  "description": "Local wardrobe, hero and kibo skins, dorm backgrounds and trial heroes",
-  "author": "Cabbird / CarolBicsi",
+  "id": "sixkn.kibo-organize",
+  "name": "Kibo Organize",
+  "description": "Filter kibo in the storage homes by source home, element, species, race, stage, labor and level, preview the move plan, then move the selected kibo into the chosen target homes one by one at a configurable pace. Target homes hold 30 slots each; when one is full the remaining kibo stay put. All reads stay local.",
+  "author": "sixkn",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
   "entry": "plugin.dll",
@@ -33,22 +33,6 @@
       "minVersion": 1
     },
     {
-      "id": "cabbird.localization",
-      "minVersion": 1
-    },
-    {
-      "id": "cabbird.unity.il2cpp",
-      "minVersion": 2
-    },
-    {
-      "id": "cabbird.unity.method-hook",
-      "minVersion": 1
-    },
-    {
-      "id": "cabbird.game-lifecycle",
-      "minVersion": 1
-    },
-    {
       "id": "cabbird.config",
       "minVersion": 1
     },
@@ -57,31 +41,28 @@
       "minVersion": 1
     },
     {
-      "id": "cabbird.storage",
+      "id": "cabbird.localization",
       "minVersion": 1
     },
     {
-      "id": "cabbird.profile",
+      "id": "cabbird.game-lifecycle",
       "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.il2cpp",
+      "minVersion": 2
     },
     {
       "id": "cabbird.json",
-      "minVersion": 1
-    },
-    {
-      "id": "cabbird.input",
       "minVersion": 1
     }
   ],
   "capabilities": [
     "ui",
     "ui-window",
-    "unity-il2cpp",
-    "interop-hook",
     "configuration",
     "scheduler",
-    "storage",
-    "json",
-    "input"
+    "unity-il2cpp",
+    "json"
   ]
 }

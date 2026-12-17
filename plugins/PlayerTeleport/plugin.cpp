@@ -70,7 +70,7 @@ bool Valid(const Settings& s) {
 }
 struct Intent {
     bool controlled{};
-    bool ground{}, closeMap{};
+    bool ground{};
     std::int32_t pointScene{};
     EntityMove move;
 };
@@ -140,7 +140,8 @@ struct Context {
     std::optional<std::int32_t> collisionMask;
     std::string groundProfileError;
     double groundRemaining{}, groundPoll{};
-    bool closeMapOnLand{};
+    bool cursorMove{};
+    int cursorPollFrames{};
     std::mutex settingsMutex;
     Settings settings, effective;
     std::atomic_bool readPositionRequested{}, coordinateTeleportRequested{};
@@ -414,8 +415,11 @@ CabbirdStatusV1 CABBIRD_CALL MapCallback(void* raw, const CabbirdIl2CppApiV2* ap
         auto& map = call.owner.mapRuntime;
         if (call.operation == MapOperation::Cursor) {
             const auto p = map.Cursor(managed, call.searchHeight);
-            call.position = {p.x, p.y, p.z};
-            call.world = map.CurrentWorld(managed);
+            if (!p) {
+                call.error = call.owner.text.Text("error.open-map", "Open the world map first");
+                return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+            }
+            call.position = {p->x, p->y, p->z};
         } else if (call.operation == MapOperation::Ground) {
             if (!call.owner.collisionMask) {
                 call.error = call.owner.groundProfileError;
@@ -458,7 +462,7 @@ void PollControlled(Context& c, const CabbirdUnityPlayerSnapshotV1& player) {
         ReleaseMotionHold(c);
         c.controlled.reset();
         c.groundMove.reset();
-        c.closeMapOnLand = false;
+        c.cursorMove = false;
         c.busy.store(false);
         return;
     }
@@ -486,15 +490,11 @@ void PollControlled(Context& c, const CabbirdUnityPlayerSnapshotV1& player) {
                               Number(result.position_error)}));
         ReleaseMotionHold(c);
         c.groundMove.reset();
-        c.closeMapOnLand = false;
     } else if (c.motionHold.id != 0 && !c.groundMove) {
-        c.holdRemaining = std::min(c.holdRemaining, 0.5);
+        if (c.cursorMove) ReleaseMotionHold(c);
+        else c.holdRemaining = std::min(c.holdRemaining, 0.5);
     }
-    if (!c.groundMove && c.closeMapOnLand) {
-        c.closeMapOnLand = false;
-        MapCall close{c, MapOperation::Close};
-        if (!CallMap(close)) LogFailure(c, close.error);
-    }
+    if (!c.groundMove) c.cursorMove = false;
     c.controlled.reset();
     c.busy.store(c.groundMove.has_value());
 }
@@ -537,7 +537,9 @@ void ApplyControlled(Context& c, const EntityMove& move, const CabbirdUnityPlaye
 }
 
 void StartExtraMove(Context& c, EntityMove move, const CabbirdUnityPlayerSnapshotV1& player,
-                    bool ground, bool close_map, bool known_height = true, float search_height = 200) {
+                    bool ground, std::optional<float> cursorSearch = std::nullopt) {
+    bool known_height = !cursorSearch;
+    const float search_height = cursorSearch.value_or(200.f);
     if (move.kind == MoveKind::Relative)
         for (std::size_t i = 0; i < 3; ++i) move.position[i] += player.position[i];
     move.kind = MoveKind::Absolute;
@@ -547,7 +549,6 @@ void StartExtraMove(Context& c, EntityMove move, const CabbirdUnityPlayerSnapsho
         return;
     }
     c.extraError.store({});
-    c.closeMapOnLand = close_map;
     if (ground) {
         if (std::abs(move.position[1]) > 5000) {
             known_height = false;
@@ -559,14 +560,12 @@ void StartExtraMove(Context& c, EntityMove move, const CabbirdUnityPlayerSnapsho
         sample.prepareHold = true;
         if (!CallMap(sample)) {
             ExtraFailure(c, sample.error);
-            c.closeMapOnLand = false;
             c.busy.store(false);
             return;
         }
         const bool held = BeginMotionHold(c, player);
         if (!sample.found && !held) {
             ExtraFailure(c, c.text.Text("error.hold_unavailable", "Player movement hold is unavailable"));
-            c.closeMapOnLand = false;
             c.busy.store(false);
             return;
         }
@@ -580,14 +579,20 @@ void StartExtraMove(Context& c, EntityMove move, const CabbirdUnityPlayerSnapsho
             std::copy(player.position, player.position + 3, c.groundReturn.begin());
             c.groundRemaining = 3.5;
             c.groundPoll = 0;
+            c.cursorPollFrames = 0;
             move.position = c.groundHold;
         }
     }
     ApplyControlled(c, move, player);
     if (!c.controlled) {
         c.groundMove.reset();
-        c.closeMapOnLand = false;
         ReleaseMotionHold(c);
+    } else if (cursorSearch) {
+        c.cursorMove = true;
+        if (c.mapClose.load()) {
+            MapCall close{c, MapOperation::Close};
+            if (!CallMap(close)) LogFailure(c, close.error);
+        }
     }
 }
 
@@ -607,13 +612,18 @@ void UpdateExtras(Context& c, const CabbirdUnityPlayerSnapshotV1& player, double
     if (c.groundMove) {
         c.groundRemaining -= std::max(0.0, delta);
         c.groundPoll -= std::max(0.0, delta);
+        if (c.cursorMove) {
+            ++c.cursorPollFrames;
+            if (c.cursorPollFrames >= 3 || c.groundRemaining <= 0) c.groundPoll = 0;
+        }
         if (!live || player.generation != c.groundMove->scene || player.entity_id != c.groundMove->entity) {
             c.groundMove.reset();
-            c.closeMapOnLand = false;
+            c.cursorMove = false;
             ReleaseMotionHold(c);
             c.busy.store(c.controlled.has_value());
         } else if (!c.controlled && c.groundPoll <= 0) {
             c.groundPoll = .1;
+            c.cursorPollFrames = 0;
             MapCall sample{c, MapOperation::Ground, c.groundMove->position};
             sample.knownHeight = c.groundKnownHeight;
             sample.searchHeight = c.groundSearchHeight;
@@ -627,12 +637,14 @@ void UpdateExtras(Context& c, const CabbirdUnityPlayerSnapshotV1& player, double
                 if (resolved && sample.found) move.position = sample.position;
                 else {
                     move.position = c.groundReturn;
-                    c.closeMapOnLand = false;
                     ExtraFailure(c, resolved ? c.text.Text("error.ground", "Ground was not loaded at the destination")
                                              : sample.error);
                 }
                 ApplyControlled(c, move, player);
-                if (!c.controlled) ReleaseMotionHold(c);
+                if (!c.controlled) {
+                    c.cursorMove = false;
+                    ReleaseMotionHold(c);
+                }
             }
         }
     }
@@ -649,7 +661,7 @@ void UpdateExtras(Context& c, const CabbirdUnityPlayerSnapshotV1& player, double
                 move.scene = player.generation;
                 move.kind = MoveKind::Absolute;
                 move.position = saved->position;
-                StartExtraMove(c, move, player, c.groundEnabled.load(), false);
+                StartExtraMove(c, move, player, c.groundEnabled.load());
             }
         }
     }
@@ -664,7 +676,7 @@ void UpdateExtras(Context& c, const CabbirdUnityPlayerSnapshotV1& player, double
             move.kind = MoveKind::Absolute;
             move.position = cursor.position;
             move.position[1] = player.position[1];
-            StartExtraMove(c, move, player, true, c.mapClose.load(), false, cursor.searchHeight);
+            StartExtraMove(c, move, player, true, cursor.searchHeight);
         } else ExtraFailure(c, cursor.error);
     }
 }
@@ -2040,7 +2052,7 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
         }
         if (const auto intent = c.intent.exchange({})) {
             if (intent->controlled)
-                StartExtraMove(c, intent->move, player, intent->ground, intent->closeMap);
+                StartExtraMove(c, intent->move, player, intent->ground);
             else {
                 c.mover.Apply(intent->move, player, c.entities, c.transforms);
                 if (!c.mover.Busy()) {
@@ -2602,7 +2614,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
           cabbird::sdk::StringView("cabbird.player-teleport"),
           cabbird::sdk::StringView("Player Teleport"),
           cabbird::sdk::StringView("Cabbird"),
-          cabbird::sdk::StringView("1.3.0"),
+          cabbird::sdk::StringView("1.3.1"),
           Load,
           Start,
           Stop,

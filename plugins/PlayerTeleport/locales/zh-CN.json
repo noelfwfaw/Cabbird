@@ -92,6 +92,7 @@
     "points.delete": "删除",
     "error.operation": "操作失败：{0}",
     "error.point-map": "该点位属于另一张地图",
+    "error.open-map": "请先打开世界地图",
     "error.ground": "目标位置地面未加载",
     "error.no_player": "需要受控玩家",
     "error.file-task": "无法安排点位文件操作",

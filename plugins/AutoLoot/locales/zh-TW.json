@@ -35,6 +35,7 @@
     "hotkeys.key-code": "按鍵 {0}",
     "hotkeys.mouse": "滑鼠 {0}",
     "settings.items": "散落物品",
-    "settings.breakable": "可破壞資源"
+    "settings.breakable": "可破壞資源",
+    "settings.instant_mining": "資源秒採"
   }
 }

@@ -1,4 +1,5 @@
 #include "cabbird/plugin_catalog.hpp"
+#include "cabbird/plugin_load_policy.hpp"
 
 #include "cabbird/plugin_package.hpp"
 
@@ -122,6 +123,10 @@ PluginCatalogSnapshot DiscoverPluginCatalog(
                         issue.path, issue.subject + " does not satisfy " + issue.expected});
                 }
             }
+        } else if (const auto error = PluginLoadPolicyError(
+                       entry.manifest->id, entry.manifest->version.ToString()); !error.empty()) {
+            entry.status = PluginCatalogStatus::Incompatible;
+            entry.issues.push_back({"host-policy", "/version", error});
         }
         entries.push_back(std::move(entry));
     }

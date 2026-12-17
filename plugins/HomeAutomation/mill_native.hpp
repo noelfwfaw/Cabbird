@@ -7,7 +7,7 @@
 // to its quality, and a crop makes the product of the same quality. An order is
 // ReqCook(building, recipe, units, {crop}, {per unit}); finished output is ReqProductFinish.
 #include "cabbird/plugin_support/native_runtime.hpp"
-#include "names.hpp"
+#include "cabbird/plugin_support/home_names.hpp"
 
 #include <algorithm>
 #include <chrono>

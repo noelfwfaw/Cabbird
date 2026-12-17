@@ -19,6 +19,7 @@
 #include "cabbird/plugin_host.hpp"
 
 #include "cabbird/plugin_manual_map.hpp"
+#include "cabbird/plugin_load_policy.hpp"
 
 #include <Windows.h>
 
@@ -184,6 +185,12 @@ std::string PluginHost::Load(const std::filesystem::path& dll_path) {
     if (loaded->descriptor.author.data != nullptr) {
         loaded->record.author.assign(loaded->descriptor.author.data,
                                      loaded->descriptor.author.size);
+    }
+
+    if (const auto error = PluginLoadPolicyError(loaded->record.id, loaded->record.version); !error.empty()) {
+        last_error_ = error;
+        loaded->module->Unload();
+        return {};
     }
 
     if (Get(loaded->record.id) != nullptr) {

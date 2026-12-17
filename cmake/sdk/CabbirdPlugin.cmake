@@ -1,10 +1,10 @@
 include(CMakeParseArguments)
 
 # One declaration owns the DLL, package data, install layout and release inventory.
-# Standard data directories live beside MANIFEST: locales/, assets/ and profile/.
+# Standard data directories live beside MANIFEST; SHARED_ASSET adds one shared file to assets/.
 function(cabbird_add_plugin target)
     set(options C_ONLY NO_RELEASE)
-    set(oneValueArgs MANIFEST PACKAGE_NAME OUTPUT_DIRECTORY)
+    set(oneValueArgs MANIFEST PACKAGE_NAME OUTPUT_DIRECTORY SHARED_ASSET)
     set(multiValueArgs SOURCES)
     cmake_parse_arguments(CABBIRD "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
     if(NOT CABBIRD_SOURCES OR NOT CABBIRD_MANIFEST)
@@ -21,6 +21,14 @@ function(cabbird_add_plugin target)
     endif()
     if(NOT CABBIRD_OUTPUT_DIRECTORY)
         set(CABBIRD_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/package/${CABBIRD_PACKAGE_NAME}")
+    endif()
+    if(CABBIRD_SHARED_ASSET)
+        if(NOT IS_ABSOLUTE "${CABBIRD_SHARED_ASSET}")
+            set(CABBIRD_SHARED_ASSET "${CMAKE_CURRENT_SOURCE_DIR}/${CABBIRD_SHARED_ASSET}")
+        endif()
+        if(NOT EXISTS "${CABBIRD_SHARED_ASSET}" OR IS_DIRECTORY "${CABBIRD_SHARED_ASSET}")
+            message(FATAL_ERROR "shared plugin asset does not exist: ${CABBIRD_SHARED_ASSET}")
+        endif()
     endif()
 
     add_library(${target} SHARED ${CABBIRD_SOURCES})
@@ -59,6 +67,7 @@ function(cabbird_add_plugin target)
         COMMAND "${CMAKE_COMMAND}"
             "-DCABBIRD_PACKAGE_SOURCE=${cabbird_package_source}"
             "-DCABBIRD_PACKAGE_MANIFEST=${CABBIRD_MANIFEST}"
+            "-DCABBIRD_PACKAGE_SHARED_ASSET=${CABBIRD_SHARED_ASSET}"
             "-DCABBIRD_PACKAGE_DIRECTORY=$<TARGET_FILE_DIR:${target}>"
             -P "${cabbird_sync_script}"
         VERBATIM)
@@ -82,6 +91,7 @@ function(cabbird_add_plugin target)
         execute_process(COMMAND \"${CMAKE_COMMAND}\"
             \"-DCABBIRD_PACKAGE_SOURCE=${cabbird_package_source}\"
             \"-DCABBIRD_PACKAGE_MANIFEST=${CABBIRD_MANIFEST}\"
+            \"-DCABBIRD_PACKAGE_SHARED_ASSET=${CABBIRD_SHARED_ASSET}\"
             \"-DCABBIRD_PACKAGE_DIRECTORY=\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${cabbird_install_directory}\"
             -P \"${cabbird_sync_script}\"
             COMMAND_ERROR_IS_FATAL ANY)

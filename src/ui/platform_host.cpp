@@ -4654,7 +4654,10 @@ private:
         ImGui::SetNextItemWidth(Scaled(106.0f));
         const char* sorts[] = {"p95", "p99", Text(cabbird::MessageId::CommonFaults),
             Text(cabbird::MessageId::DiagnosticsSlowCalls),
-            Text(cabbird::MessageId::CommonName)};
+            Text(cabbird::MessageId::CommonName),
+            Text(cabbird::MessageId::PerformanceMean),
+            Text(cabbird::MessageId::PerformancePeak),
+            Text(cabbird::MessageId::PerformanceRate), "ms/s"};
         cabbird::glass::Combo("##performance-sort", &performance_sort_, sorts, IM_ARRAYSIZE(sorts));
         ImGui::EndChild();
 
@@ -4679,6 +4682,10 @@ private:
             case 1: return row.metrics->p99_milliseconds;
             case 2: return static_cast<double>(row.metrics->faults);
             case 3: return static_cast<double>(row.metrics->slow_calls);
+            case 5: return row.metrics->mean_milliseconds;
+            case 6: return row.metrics->peak_milliseconds;
+            case 7: return static_cast<double>(row.metrics->calls_last_second);
+            case 8: return static_cast<double>(row.metrics->milliseconds_per_second.back());
             default: return 0.0;
             }
         };
@@ -4708,48 +4715,48 @@ private:
             return;
         }
 
-        const float detail_height = IsCompact() ? 0.0f : 168.0f;
+        const float detail_height = (std::max)(0.0f,
+            (std::min)(Scaled(260.0f), ImGui::GetContentRegionAvail().y * 0.48f));
         BeginShellBodyChild("PlatformPerformanceTablePane", ImVec2(0.0f,
-            detail_height == 0.0f ? 0.0f : -detail_height - 4.0f), true,
+            -detail_height - 4.0f), true,
             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         DrawPerformanceTable(rows);
         EndShellBodyChild();
-        if (!IsCompact()) {
-            BeginShellBodyChild("PlatformPerformanceDetail", ImVec2(0.0f, detail_height), true);
-            DrawSelectedPerformanceDetail();
-            EndShellBodyChild();
-        }
+        BeginShellBodyChild("PlatformPerformanceDetail", ImVec2(0.0f, detail_height), true);
+        DrawSelectedPerformanceDetail();
+        EndShellBodyChild();
     }
 
     void DrawPerformanceTable(const std::vector<PerformanceRow>& rows) {
-        const int columns = IsCompact() ? 5 : 9;
+        const int columns = IsCompact() ? 6 : 10;
         if (!ImGui::BeginTable("PlatformPerformanceTable", columns,
                 ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY |
-                ImGuiTableFlags_SizingStretchProp, ShellScrollTableSize())) {
+                ImGuiTableFlags_ScrollX | ImGuiTableFlags_SizingFixedFit, ShellScrollTableSize())) {
             return;
         }
         ImGui::TableSetupColumn(Text(cabbird::MessageId::CommonPlugin),
-            ImGuiTableColumnFlags_WidthStretch, 1.0f);
+            ImGuiTableColumnFlags_WidthFixed, Scaled(150.0f));
         ImGui::TableSetupColumn(Text(cabbird::MessageId::CommonCallback),
-            ImGuiTableColumnFlags_WidthFixed, 72.0f);
+            ImGuiTableColumnFlags_WidthFixed, Scaled(72.0f));
+        ImGui::TableSetupColumn("ms/s", ImGuiTableColumnFlags_WidthFixed, Scaled(74.0f));
         ImGui::TableSetupColumn(Text(cabbird::MessageId::CommonCalls),
-            ImGuiTableColumnFlags_WidthFixed, 64.0f);
+            ImGuiTableColumnFlags_WidthFixed, Scaled(64.0f));
         if (IsCompact()) {
-            ImGui::TableSetupColumn("p95", ImGuiTableColumnFlags_WidthFixed, 66.0f);
+            ImGui::TableSetupColumn("p95", ImGuiTableColumnFlags_WidthFixed, Scaled(66.0f));
             ImGui::TableSetupColumn(Text(cabbird::MessageId::CommonState),
-                ImGuiTableColumnFlags_WidthFixed, 72.0f);
+                ImGuiTableColumnFlags_WidthFixed, Scaled(72.0f));
         } else {
             ImGui::TableSetupColumn(Text(cabbird::MessageId::CommonFaults),
-                ImGuiTableColumnFlags_WidthFixed, 60.0f);
+                ImGuiTableColumnFlags_WidthFixed, Scaled(60.0f));
             ImGui::TableSetupColumn(Text(cabbird::MessageId::CommonSlow),
-                ImGuiTableColumnFlags_WidthFixed, 58.0f);
-            ImGui::TableSetupColumn("p50", ImGuiTableColumnFlags_WidthFixed, 62.0f);
-            ImGui::TableSetupColumn("p95", ImGuiTableColumnFlags_WidthFixed, 62.0f);
-            ImGui::TableSetupColumn("p99", ImGuiTableColumnFlags_WidthFixed, 62.0f);
+                ImGuiTableColumnFlags_WidthFixed, Scaled(58.0f));
+            ImGui::TableSetupColumn("p50", ImGuiTableColumnFlags_WidthFixed, Scaled(62.0f));
+            ImGui::TableSetupColumn("p95", ImGuiTableColumnFlags_WidthFixed, Scaled(62.0f));
+            ImGui::TableSetupColumn("p99", ImGuiTableColumnFlags_WidthFixed, Scaled(62.0f));
             ImGui::TableSetupColumn(Text(cabbird::MessageId::CommonState),
-                ImGuiTableColumnFlags_WidthFixed, 82.0f);
+                ImGuiTableColumnFlags_WidthFixed, Scaled(82.0f));
         }
-        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupScrollFreeze(1, 1);
         ImGui::TableHeadersRow();
         ImGuiListClipper clipper;
         clipper.Begin(static_cast<int>(rows.size()));
@@ -4761,13 +4768,18 @@ private:
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 const std::string& name = row.plugin->name.empty() ? row.plugin->id : row.plugin->name;
-                if (ImGui::Selectable(name.c_str(), performance_selected_plugin_id_ == row.plugin->id,
+                const bool selected = performance_selected_plugin_id_ == row.plugin->id &&
+                    performance_selected_update_ == row.update;
+                if (ImGui::Selectable(name.c_str(), selected,
                         ImGuiSelectableFlags_SpanAllColumns)) {
                     performance_selected_plugin_id_ = row.plugin->id;
+                    performance_selected_update_ = row.update;
                 }
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(Text(row.update
                     ? cabbird::MessageId::CommonUpdate : cabbird::MessageId::CommonDraw));
+                ImGui::TableNextColumn();
+                ImGui::Text("%.3f", metrics.milliseconds_per_second.back());
                 ImGui::TableNextColumn();
                 ImGui::Text("%llu", static_cast<unsigned long long>(metrics.calls));
                 if (IsCompact()) {
@@ -4776,9 +4788,6 @@ private:
                         ImGui::TextDisabled("%s", Text(cabbird::MessageId::CommonNone));
                     }
                     else ImGui::Text("%.3f", metrics.p95_milliseconds);
-                    ImGui::TableNextColumn();
-                    ImGui::TextColored(PluginStateColor(row.plugin->UiState()), "%s",
-                        DisplayPluginState(row.plugin->UiState()));
                 } else {
                     ImGui::TableNextColumn(); ImGui::Text("%llu", static_cast<unsigned long long>(metrics.faults));
                     ImGui::TableNextColumn(); ImGui::Text("%llu", static_cast<unsigned long long>(metrics.slow_calls));
@@ -4794,10 +4803,10 @@ private:
                     if (metrics.calls == 0) ImGui::TextDisabled(
                         "%s", Text(cabbird::MessageId::CommonNoSamples));
                     else ImGui::Text("%.3f", metrics.p99_milliseconds);
-                    ImGui::TableNextColumn();
-                    ImGui::TextColored(PluginStateColor(row.plugin->UiState()), "%s",
-                        DisplayPluginState(row.plugin->UiState()));
                 }
+                ImGui::TableNextColumn();
+                ImGui::TextColored(PluginStateColor(row.plugin->UiState()), "%s",
+                    DisplayPluginState(row.plugin->UiState()));
                 ImGui::PopID();
             }
         }
@@ -4818,9 +4827,39 @@ private:
             Format(cabbird::MessageId::DiagnosticsGeneration, arguments);
         ImGui::TextDisabled("%s", generation_text.c_str());
         ImGui::Separator();
-        ImGui::TextDisabled("%s", Text(cabbird::MessageId::DiagnosticsUpdateBudget));
-        ImGui::TextDisabled("%s", Text(cabbird::MessageId::DiagnosticsDrawBudget));
-        ImGui::TextDisabled("%s", Text(cabbird::MessageId::DiagnosticsDeveloperHint));
+        using Id = cabbird::MessageId;
+        const auto& metrics = performance_selected_update_ ? plugin->update_metrics : plugin->draw_metrics;
+        const auto& budgets = plugins_.CallbackBudgets();
+        const double budget = performance_selected_update_ ? budgets.update_slow_milliseconds
+                                                           : budgets.draw_slow_milliseconds;
+        ImGui::Text("%s   %llu %s   %.3f ms/s", Text(performance_selected_update_ ? Id::CommonUpdate : Id::CommonDraw),
+            static_cast<unsigned long long>(metrics.calls_last_second), Text(Id::PerformanceRate),
+            metrics.milliseconds_per_second.back());
+        if (metrics.calls == 0) {
+            ImGui::TextDisabled("%s", Text(Id::CommonNoSamples));
+        } else {
+            const auto count = std::to_string((std::min<std::uint64_t>)(metrics.calls, 512));
+            const std::array<std::string_view, 1> sample_args{count};
+            ImGui::TextWrapped("%s   %s %.3f ms   %s %.3f ms",
+                Format(Id::PerformanceSamples, sample_args).c_str(),
+                Text(Id::PerformanceMean), metrics.mean_milliseconds,
+                Text(Id::PerformancePeak), metrics.peak_milliseconds);
+            ImGui::TextWrapped("p50 %.3f   p95 %.3f   p99 %.3f ms",
+                metrics.p50_milliseconds, metrics.p95_milliseconds, metrics.p99_milliseconds);
+            const auto& history = metrics.milliseconds_per_second;
+            const float peak = *std::max_element(history.begin(), history.end());
+            ImGui::TextDisabled("%s   0 - %.3f ms/s", Text(Id::PerformanceHistory), peak);
+            ImGui::PlotLines("##callback-history", history.data(), static_cast<int>(history.size()),
+                0, nullptr, 0.0f, peak > 0 ? peak : 1.0f, ImVec2(ImGui::GetContentRegionAvail().x, Scaled(62.0f)));
+        }
+        ImGui::TextWrapped("%s %.3f ms   %s %llu   %s %llu", Text(Id::PerformanceBudget), budget,
+            Text(Id::CommonSlow), static_cast<unsigned long long>(metrics.slow_calls),
+            Text(Id::CommonFaults), static_cast<unsigned long long>(metrics.faults));
+        const auto& platform = plugin->platform_diagnostics;
+        ImGui::TextWrapped("%s %zu   %s %zu   %s %llu",
+            Text(Id::PerformanceQueue), platform.queued_tasks,
+            Text(Id::DeveloperResourceLedger), platform.resources.ledger_resources,
+            Text(Id::PerformanceLogs), static_cast<unsigned long long>(platform.logs_last_minute));
     }
 
     void DrawLogsShell() {
@@ -8194,10 +8233,11 @@ private:
     bool operation_details_popup_requested_{};
     float plugin_list_width_{};
     std::string performance_selected_plugin_id_;
+    bool performance_selected_update_{true};
     std::size_t selected_log_index_{};
     int performance_callback_filter_{};
     int performance_state_filter_{};
-    int performance_sort_{};
+    int performance_sort_{8};
     SettingsSection settings_section_{SettingsSection::Interface};
     SettingsSection settings_drawing_section_{SettingsSection::Interface};
     bool settings_section_heading_drawn_{};

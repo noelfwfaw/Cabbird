@@ -23,12 +23,79 @@ constexpr const char* MetricKey(ProgressMetric metric) {
     return index < std::size(keys) ? keys[index] : "";
 }
 
+// The route and the progress list must agree on which games need player input.
+constexpr bool RequiresManualPlay(int type) { return type == 2 || type == 18 || type == 19; }
+
+// Borrow the store only for this Game callback. Completion survives a replayable
+// challenge resetting its world object. A finish flag alone does not prove payout.
+class ChallengeProgress final {
+public:
+    std::optional<bool> Read(Access& a, int playable, bool allowFinish = false) {
+        if (playable <= 0) return {};
+        if (!resolved_) {
+            resolved_ = true;
+            auto* manager = a.Static("Lens.Gameplay.UI.StoreManager", "Instance");
+            auto* dictionary = a.Get(manager, "m_typeDict");
+            if (!dictionary) return {};
+            auto* type = a.r.SystemType("Lens.Gameplay.UI.PlayableStore");
+            if (!a.Boolean(a.Call(dictionary, "ContainsKey", {type}))) return {};
+            store_ = a.Call(dictionary, "get_Item", {type});
+            if (!store_) return {};
+            auto* cls = a.r.Api().v1.il2cpp_object_get_class(store_);
+            completed_ = a.r.TryMethod(cls, "CheckIsCompleted", "System.Boolean", {"System.UInt32"});
+            if (!completed_) finish_ = a.r.TryMethod(cls, "CheckIsFinish", "System.Boolean", {"System.UInt32"});
+        }
+        const auto* method = completed_ ? completed_ : allowFinish ? finish_ : nullptr;
+        if (!method) return {};
+        auto id = static_cast<std::uint32_t>(playable);
+        return a.r.Value<bool>(a.r.Invoke(method, store_, {&id}));
+    }
+private:
+    bool resolved_{};
+    Object* store_{};
+    const Method *completed_{}, *finish_{};
+};
+
 // C++ equivalent of Kibo's official exploration configuration and progress join
 class Report final {
 public:
     void Bind(cabbird::sdk::Localizer& text) noexcept { text_ = &text; }
     static int PrimaryArea(Access& a, int scene, int area) {
         auto* game = a.Global("L_GameTpl"); return game ? CatalogArea(a, a.Call(game,"getWorldAreaTpl"), scene, area) : 0;
+    }
+    // Zero means a known list without this marker. An unavailable catalogue
+    // cannot establish that a locked destination is outside exploration.
+    static std::optional<int> WaypointVisit(Access& a, int scene, int id) {
+        try {
+            auto* game = a.Global("L_GameTpl");
+            if (!game || !a.Get(game, "getExploreTpl")) return std::nullopt;
+            auto* explore = a.Call(game, "getExploreTpl");
+            if (!explore || !a.Get(explore, "getExploreTplByMapId")) return std::nullopt;
+            auto* store = a.StaticCall(kStore, "GetStore");
+            if (!store) return std::nullopt;
+            auto* info = a.Call(store, "GetExploreInfo", {a.Box<std::int32_t>(scene)});
+            // Subscenes share a map catalogue, but conditions still identify the scene.
+            const int map = a.Int(a.Get(info, "mapId"), scene);
+            bool listed{};
+            for (auto* row : a.Items(a.Call(explore, "getExploreTplByMapId", {a.Box<std::int32_t>(map)}))) {
+                if (a.Int(a.Get(row, "exploreType")) != 6) continue;
+                const auto parts = a.Ints(a.Get(row, "condition"));
+                if (parts.size() < 4 || parts[0] != 2500 || parts[1] != 26009 || parts[2] != scene) continue;
+                listed = true;
+                if (parts[3] != id) continue;
+                if (!a.Get(explore, "getId")) return std::nullopt;
+                const int mission = a.Int(a.Call(explore, "getId", {row}));
+                return mission > 0 ? std::optional<int>{mission} : std::nullopt;
+            }
+            return listed ? std::optional<int>{0} : std::nullopt;
+        } catch (const std::runtime_error&) {
+            // A failed template read is inconclusive. The route already bounds incomplete scans.
+            return std::nullopt;
+        }
+    }
+    static bool VisitCredited(Access& a, int mission) {
+        Entry entry; entry.id = mission; entry.areaTotal = 1;
+        return ReadProgress(a, a.StaticCall(kStore, "GetStore"), entry).complete.value_or(false);
     }
     Json Snapshot(Access& a, Targets& targets, int selectedScene, MetricMask selectedMetrics, int collectionGroup, unsigned revision) {
         const int current = a.Scene(); if (!selectedScene) selectedScene = current == 201 ? 200 : current;
@@ -129,7 +196,7 @@ public:
 private:
     static constexpr auto kStore = "Lens.Gameplay.UI.worldExplore.WorldExploreStore";
     struct Entry { int id{}, area{}, category{}; std::string name; ProgressMetric metric{}; std::optional<int> total, areaTotal; };
-    struct Detail { int id{}, area{}, entry{}, teleport{}, playable{}; std::string name, tag, kind; ProgressMetric metric{}; };
+    struct Detail { int id{}, area{}, entry{}, teleport{}, playable{}; std::string name, tag, kind; ProgressMetric metric{}; bool simple{}; };
     struct Config { int scene{}, map{}; unsigned revision{}; std::vector<Entry> entries; std::vector<Detail> details; Json areas = Json::array(), groups = Json::array(); };
     struct Progress { std::optional<int> count; std::optional<bool> complete; };
     struct Stat { std::optional<int> count{0}, total{0}; };
@@ -224,11 +291,16 @@ private:
                     const int spawn = a.Int(a.Call(spawners, "getId", {spawner}));
                     for (auto* instance : a.Items(a.Call(world, "getAllTplBySpawnerId", {a.Box<std::int32_t>(scene), a.Box<std::int32_t>(spawn)}))) {
                         const int id = a.Int(a.Call(world, "getId", {instance})); int playable{}, playableType{};
+                        bool skip{};
                         if (entry.metric == ProgressMetric::Challenges) {
                             auto* playables = a.Call(game, "getPlayableTpl"); playable = By(a, world, "getExpandId", instance, "expandId");
-                            auto* config = a.Call(playables, "getTplById", {a.Box<std::int32_t>(playable)}); if (config) playableType = a.Int(a.Call(playables, "getType", {config}));
+                            auto* config = a.Call(playables, "getTplById", {a.Box<std::int32_t>(playable)});
+                            if (config) playableType = a.Int(a.Call(playables, "getType", {config}));
+                            // The area panel counts types 28 and 29. Unconfigured objects and
+                            // types 1 and 17 do not contribute to its challenge totals.
+                            skip = !config || photos.contains(id) || playableType == 1 || playableType == 4 ||
+                                playableType == 17 || playableType == 22 || playableType == 38 || playableType == 39;
                         }
-                        const bool skip = entry.metric == ProgressMetric::Challenges && (photos.contains(id) || playableType == 4 || playableType == 22 || playableType == 28 || playableType == 29 || playableType == 38 || playableType == 39);
                         auto* areaValues = a.Get(instance, "worldAreaIds"); auto* story = a.Get(instance, "isstory");
                         const bool matches = story && a.False(story) && InArea(a, areas, scene, areaValues, entry.area);
                         if (type == 7 && entry.metric != ProgressMetric::None && entry.area > 0 && !skip && matches) {
@@ -237,7 +309,13 @@ private:
                                 auto* source = a.Table("TDWorldSpawnerTable", spawn); detail.name = a.Name(source);
                                 if (detail.name.empty()) detail.name = PuzzleName(a, source, spawn);
                                 detail.tag = detail.name;
-                            } else if (entry.metric == ProgressMetric::Challenges) detail.tag = Challenge(playableType);
+                            } else if (entry.metric == ProgressMetric::Challenges) {
+                                detail.tag = Challenge(playableType);
+                                if (RequiresManualPlay(playableType)) {
+                                    const std::string_view args[]{detail.tag, detail.name};
+                                    detail.name = text_->Format("target.manual-challenge", "{0} (manual) - {1}", args);
+                                }
+                            }
                             add(std::move(detail));
                         }
                         ++*entry.total;
@@ -269,7 +347,7 @@ private:
             if (entry.metric == ProgressMetric::Waypoints) {
                 const auto parts = a.Ints(a.Get(row, "condition"));
                 if (parts.size() >= 4 && parts[0] == 2500 && parts[2] == scene) add({parts[3], entry.area, entry.id, parts[3], 0, entry.name,
-                    parts[1] == 26009 ? T("runtime.69", "Simple node") : T("runtime.70", "Star-vein node"), "waypoint", entry.metric});
+                    parts[1] == 26009 ? T("runtime.69", "Simple node") : T("runtime.70", "Star-vein node"), "waypoint", entry.metric, parts[1] == 26009});
             } else if (entry.metric == ProgressMetric::Starlinks || entry.metric == ProgressMetric::PhotoSpots || entry.metric == ProgressMetric::StrongEnemies) {
                 const auto name = EntryName(a, game, row, entry.metric, entry.name); std::string tag; int teleport{};
                 if (entry.metric == ProgressMetric::StrongEnemies) {
@@ -298,6 +376,8 @@ private:
     }
     std::string Challenge(int type) const {
         if (type == 2) return T("runtime.51", "Mount challenge");
+        if (type == 18) return T("challenge.taiko", "Taiko");
+        if (type == 19) return T("challenge.bowling", "Bowling");
         if (type == 5 || type == 24 || type == 26 || type == 41) return T("runtime.52", "Transformation challenge");
         if (type == 27 || type == 32) return T("runtime.53", "Tracking challenge");
         if (type <= 0) return T("runtime.68", "Exploration challenge");
@@ -336,37 +416,20 @@ private:
     Json Details(Access& a, const Config& config, const std::map<int, Progress>& missions, int scene, MetricMask metrics) {
         Json rows = Json::array();
         const bool waypoints = (metrics & MetricBit(ProgressMetric::Waypoints)) != 0;
-        const auto unlocks = waypoints ? TransferUnlocks(a, scene) : std::map<int,bool>{};
         std::map<int,std::string> markNames;
-        if (waypoints) {
-            const int transfer = a.r.Enum("Azur.Gameplay.MapManager.mapSievingType", "transfer");
-            for (auto* row : WorldFilterMarks(a, scene))
-                if (a.Int(a.Get(row, "worldId")) == scene && a.Int(a.Get(row, "markType")) == transfer)
-                    markNames[a.Int(a.Get(row, "worldmapId"))] = a.Name(row);
-        }
-        Object* playables{};
-        const Method* challengeComplete{};
-        if (metrics & MetricBit(ProgressMetric::Challenges)) {
-            auto* manager = a.Static("Lens.Gameplay.UI.StoreManager", "Instance"); auto* dictionary = a.Get(manager, "m_typeDict");
-            auto* type = a.r.SystemType("Lens.Gameplay.UI.PlayableStore");
-            if (dictionary && a.Boolean(a.Call(dictionary, "ContainsKey", {type}))) playables = a.Call(dictionary, "get_Item", {type});
-            if (playables) {
-                auto* cls = a.r.Api().v1.il2cpp_object_get_class(playables);
-                challengeComplete = a.r.TryMethod(cls,"CheckIsCompleted","System.Boolean",{"System.UInt32"});
-                if (!challengeComplete) challengeComplete = a.r.TryMethod(cls,"CheckIsFinish","System.Boolean",{"System.UInt32"});
-            }
-        }
+        const auto unlocks = waypoints ? TransferUnlocks(a, scene, &markNames) : std::map<int,bool>{};
+        ChallengeProgress challenges;
         for (const auto& detail : config.details) {
             if (!(metrics & MetricBit(detail.metric))) continue;
             const auto mission = missions.find(detail.entry); const Progress progress = mission == missions.end() ? Progress{} : mission->second;
             std::optional<bool> complete;
             if (detail.kind == "waypoint") {
-                if (const auto found = unlocks.find(detail.id); found != unlocks.end()) complete = found->second;
+                if (const auto found = unlocks.find(detail.id); found != unlocks.end())
+                    complete = found->second && (!detail.simple || progress.complete.value_or(true));
                 else if (progress.complete.value_or(false)) complete = true;
                 else complete = Complete(a, detail.id);
-            } else if (detail.kind == "challenge" && challengeComplete && detail.playable > 0) {
-                auto id = static_cast<std::uint32_t>(detail.playable);
-                complete = a.r.Value<bool>(a.r.Invoke(challengeComplete,playables,{&id}));
+            } else if (detail.kind == "challenge") {
+                complete = challenges.Read(a, detail.playable, true);
             }
             if (!complete && (detail.kind == "object" || detail.kind == "challenge")) complete = progress.complete.value_or(false) || Complete(a, detail.id);
             else if (!complete && detail.kind == "facility") {

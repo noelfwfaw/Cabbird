@@ -7,6 +7,7 @@
 #include "cabbird/plugin_capability_policy.hpp"
 #include "cabbird/plugin_dependency_resolver.hpp"
 #include "cabbird/plugin_manual_map.hpp"
+#include "cabbird/plugin_load_policy.hpp"
 #include "cabbird/plugin_native_dependency.hpp"
 #include "cabbird/plugin_package.hpp"
 #include "cabbird/plugin_profile.hpp"
@@ -26,7 +27,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <deque>
+#include <numeric>
 #include <fstream>
 #include <future>
 #include <iomanip>
@@ -363,28 +364,79 @@ PersistentUiState ParseUiWindowState(
     return result;
 }
 
+using MonitorClock = std::chrono::steady_clock;
+
+std::int64_t MonitorSecond(MonitorClock::time_point time) {
+    return std::chrono::duration_cast<std::chrono::seconds>(time.time_since_epoch()).count();
+}
+
+// Keep the current partial second separate from the 60 completed seconds.
+struct ActivityWindow {
+    struct Bucket {
+        std::int64_t second{-1};
+        std::uint64_t count{};
+        double milliseconds{};
+    };
+    std::array<Bucket, 61> buckets{};
+
+    void Record(std::int64_t second, double elapsed) {
+        if (second < 0) return;
+        auto& bucket = buckets[static_cast<std::size_t>(second) % buckets.size()];
+        if (bucket.second != second) bucket = {second};
+        ++bucket.count;
+        bucket.milliseconds += elapsed;
+    }
+
+    Bucket Read(std::int64_t second) const {
+        if (second < 0) return {};
+        const auto& bucket = buckets[static_cast<std::size_t>(second) % buckets.size()];
+        return bucket.second == second ? bucket : Bucket{};
+    }
+};
+
 struct CallbackMetrics {
     std::uint64_t calls{};
     std::uint64_t faults{};
     std::uint64_t slow_calls{};
-    std::deque<double> milliseconds;
+    std::array<double, 512> milliseconds{};
+    ActivityWindow activity;
+    mutable std::mutex mutex;
 
-    void Record(double elapsed, bool fault, double slow_threshold) {
+    void Record(double elapsed, bool fault, double slow_threshold, MonitorClock::time_point end) {
+        std::scoped_lock lock(mutex);
+        activity.Record(MonitorSecond(end), elapsed);
+        milliseconds[calls % milliseconds.size()] = elapsed;
         ++calls;
         if (fault) ++faults;
         if (elapsed >= slow_threshold) ++slow_calls;
-        milliseconds.push_back(elapsed);
-        if (milliseconds.size() > 512) milliseconds.pop_front();
     }
 
-    [[nodiscard]] CallbackMetricsView View() const {
-        CallbackMetricsView result{calls, faults, slow_calls};
-        if (milliseconds.empty()) return result;
-        std::vector<double> sorted(milliseconds.begin(), milliseconds.end());
-        std::sort(sorted.begin(), sorted.end());
+    [[nodiscard]] CallbackMetricsView View(std::int64_t now) const {
+        CallbackMetricsView result;
+        std::array<double, 512> sorted;
+        {
+            std::scoped_lock lock(mutex);
+            if (!calls) return result;
+            result.calls = calls;
+            result.faults = faults;
+            result.slow_calls = slow_calls;
+            sorted = milliseconds;
+            result.calls_last_second = activity.Read(now - 1).count;
+            auto& history = result.milliseconds_per_second;
+            auto second = now - static_cast<std::int64_t>(history.size());
+            for (float& value : history) value = static_cast<float>(activity.Read(second++).milliseconds);
+        }
+        const auto count = (std::min)(result.calls, sorted.size());
+        const auto end = sorted.begin() + count;
+        result.mean_milliseconds = std::accumulate(sorted.begin(), end, 0.0) / count;
+        result.peak_milliseconds = *std::max_element(sorted.begin(), end);
+        auto first = sorted.begin();
         const auto percentile = [&](double value) {
-            const auto index = static_cast<std::size_t>(value * static_cast<double>(sorted.size() - 1));
-            return sorted[index];
+            const auto index = static_cast<std::size_t>(value * static_cast<double>(count - 1));
+            const auto target = sorted.begin() + index;
+            std::nth_element(first, target, end);
+            first = target;
+            return *target;
         };
         result.p50_milliseconds = percentile(0.50);
         result.p95_milliseconds = percentile(0.95);
@@ -1635,6 +1687,8 @@ struct WebCallbackBinding final {
 };
 
 struct PluginServiceContext {
+    mutable std::mutex log_mutex;
+    ActivityWindow log_activity;
     struct MotionRequest {
         const CabbirdUnityPlayerMotionServiceV1* adapter{};
         CabbirdGenerationHandleV1 native_handle{};
@@ -2270,6 +2324,10 @@ void CABBIRD_CALL LogV1(void* user, std::uint32_t level, CabbirdStringViewV1 mes
     auto callback = AcquireServiceCallback(context);
     if (context != nullptr && context->scope != nullptr && !callback) return;
     if (context != nullptr && context->manager != nullptr && g_manager == context->manager) {
+        {
+            std::scoped_lock lock(context->log_mutex);
+            context->log_activity.Record(MonitorSecond(MonitorClock::now()), 0);
+        }
         context->manager->LogPlugin(
             static_cast<CabbirdCoreLogLevelV1>(level), std::move(copy),
             context->plugin_id, context->generation);
@@ -5139,6 +5197,14 @@ bool PluginManager::LoadBinary(
         Log(CABBIRD_CORE_LOG_LEVEL_V1_ERROR, std::move(message));
     };
 
+    const auto policy_error = cabbird::PluginLoadPolicyError(
+        shadow_generation.manifest.id, shadow_generation.manifest.version.ToString());
+    if (!policy_error.empty()) {
+        reject(policy_error);
+        discard_shadow();
+        return false;
+    }
+
     const cabbird::PluginCapabilityGrant grant =
         cabbird::ResolvePluginCapabilityGrant(&shadow_generation.manifest);
     if (!grant.IsEnforceable()) {
@@ -5272,6 +5338,13 @@ bool PluginManager::LoadBinary(
         if (plugin->view.id != shadow_generation.plugin_id) {
             reject("plugin identity mismatch: manifest=" + shadow_generation.plugin_id +
                     " descriptor=" + plugin->view.id);
+            unload_module(plugin->module);
+            discard_shadow();
+            return false;
+        }
+        const auto descriptor_error = cabbird::PluginLoadPolicyError(plugin->view.id, plugin->view.version);
+        if (!descriptor_error.empty() || plugin->view.version != shadow_generation.manifest.version.ToString()) {
+            reject(descriptor_error.empty() ? "plugin version mismatch between manifest and DLL descriptor" : descriptor_error);
             unload_module(plugin->module);
             discard_shadow();
             return false;
@@ -6118,10 +6191,9 @@ void PluginManager::GameUpdate(double delta_seconds) {
             }
         }
         if (invoked) {
-            const double elapsed = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - started).count();
-            plugin->update_metrics.Record(
-                elapsed, fault, callback_budgets_.update_slow_milliseconds);
+            const auto end = MonitorClock::now();
+            const double elapsed = std::chrono::duration<double, std::milli>(end - started).count();
+            plugin->update_metrics.Record(elapsed, fault, callback_budgets_.update_slow_milliseconds, end);
             if (callback_evidence_observer_) {
                 try {
                     callback_evidence_observer_({
@@ -6390,10 +6462,9 @@ void PluginManager::Draw(void* imgui_context, const bool persistent_overlays_onl
             }
         }
         if (invoked) {
-            const double elapsed = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - started).count();
-            plugin->draw_metrics.Record(
-                elapsed, fault, callback_budgets_.draw_slow_milliseconds);
+            const auto end = MonitorClock::now();
+            const double elapsed = std::chrono::duration<double, std::milli>(end - started).count();
+            plugin->draw_metrics.Record(elapsed, fault, callback_budgets_.draw_slow_milliseconds, end);
             if (callback_evidence_observer_) {
                 try {
                     callback_evidence_observer_({
@@ -7053,6 +7124,7 @@ PluginRuntimeDiagnosticsSnapshot PluginManager::DiagnosticsSnapshot() const {
             view.platform_diagnostics = std::move(diagnostics);
         };
 
+    const auto now = MonitorSecond(MonitorClock::now());
     const auto append_loaded = [&](const LoadedPlugin& plugin, const bool quarantined) {
         PluginView view = plugin.view;
         view.enabled = !quarantined;
@@ -7067,9 +7139,15 @@ PluginRuntimeDiagnosticsSnapshot PluginManager::DiagnosticsSnapshot() const {
         } else if (!plugin.faulted) {
             view.status_reason.clear();
         }
-        view.update_metrics = plugin.update_metrics.View();
-        view.draw_metrics = plugin.draw_metrics.View();
+        view.update_metrics = plugin.update_metrics.View(now);
+        view.draw_metrics = plugin.draw_metrics.View(now);
         populate_platform_diagnostics(plugin, view);
+        {
+            std::scoped_lock lock(plugin.service_context.log_mutex);
+            for (auto second = now - 60; second < now; ++second) {
+                view.platform_diagnostics.logs_last_minute += plugin.service_context.log_activity.Read(second).count;
+            }
+        }
         snapshot.plugins.push_back(std::move(view));
     };
 
@@ -7100,6 +7178,15 @@ std::string PluginManager::DiagnosticsJson() const {
             output += cabbird::json::Quote(values[index]);
         }
         output.push_back(']');
+    };
+    const auto callback_json = [](const CallbackMetricsView& metrics) {
+        return nlohmann::json{
+            {"calls", metrics.calls}, {"faults", metrics.faults},
+            {"callsLastSecond", metrics.calls_last_second},
+            {"msLastSecond", metrics.milliseconds_per_second.back()},
+            {"meanMs", metrics.mean_milliseconds}, {"peakMs", metrics.peak_milliseconds},
+            {"p50Ms", metrics.p50_milliseconds}, {"p95Ms", metrics.p95_milliseconds},
+            {"p99Ms", metrics.p99_milliseconds}}.dump();
     };
     for (std::size_t index = 0; index < snapshot.plugins.size(); ++index) {
         if (index != 0) output.push_back(',');
@@ -7136,7 +7223,10 @@ std::string PluginManager::DiagnosticsJson() const {
             ",\"textures\":" + std::to_string(resources.textures) +
             ",\"hotkeys\":" + std::to_string(resources.hotkeys) +
             "},\"queuedTasks\":" + std::to_string(platform.queued_tasks) +
-            ",\"callbacks\":{\"updateSlow\":" +
+            ",\"logsLastMinute\":" + std::to_string(platform.logs_last_minute) +
+            ",\"callbacks\":{\"update\":" + callback_json(plugin.update_metrics) +
+            ",\"draw\":" + callback_json(plugin.draw_metrics) +
+            ",\"updateSlow\":" +
                 std::to_string(plugin.update_metrics.slow_calls) +
             ",\"drawSlow\":" + std::to_string(plugin.draw_metrics.slow_calls) +
             ",\"scoped\":{\"calls\":" +

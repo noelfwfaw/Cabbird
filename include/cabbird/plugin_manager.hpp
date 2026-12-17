@@ -12,6 +12,7 @@
 #include "cabbird/ui_resource_registry.hpp"
 #include "cabbird/ui_resource_render_backend.hpp"
 
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <chrono>
@@ -50,6 +51,10 @@ struct CallbackMetricsView {
     double p50_milliseconds{};
     double p95_milliseconds{};
     double p99_milliseconds{};
+    double mean_milliseconds{};
+    double peak_milliseconds{};
+    std::uint64_t calls_last_second{};
+    std::array<float, 60> milliseconds_per_second{};
 };
 
 struct PluginServiceVersionView {
@@ -80,6 +85,7 @@ struct PluginScopedCallbackMetricsView {
 };
 
 struct PluginPlatformDiagnosticsView {
+    std::uint64_t logs_last_minute{};
     bool capability_enforced{};
     std::vector<std::string> capabilities;
     std::vector<PluginServiceVersionView> services;

@@ -314,6 +314,14 @@ private:
         } catch (...) {}
     }
     static std::string Label(int id, const std::string& name) { return name.empty() ? std::to_string(id) : name; }
+    // Distinct egg kinds can share a localized name. Only qualify rows that would look identical.
+    static void DistinguishEggNames(std::vector<EggKind>& kinds) {
+        std::map<std::string, int> counts;
+        for (const auto& kind : kinds) ++counts[kind.name];
+        for (auto& kind : kinds)
+            if (!kind.name.empty() && counts.at(kind.name) > 1)
+                kind.name += " (" + std::to_string(kind.id) + ")";
+    }
     static const CookJob* FindCook(const Settings& s, int recipe) {
         const auto it = std::find_if(s.cook.begin(), s.cook.end(), [&](const CookJob& job) { return job.recipe == recipe; });
         return it == s.cook.end() ? nullptr : &*it;
@@ -357,6 +365,7 @@ private:
     void Refresh(Runtime& r, int detail, const Settings& settings) {
         local_.stakes = hatchery_.Stakes(r);
         local_.kinds = hatchery_.Kinds(r);
+        DistinguishEggNames(local_.kinds);
         local_.recipes = CookRecipes(r, layout_, cookSites_);
         local_.pots = cook_.Sites(r, CookBuildings(r, layout_));
         local_.goods = Goods(r, layout_, goodsSites_);
@@ -407,7 +416,7 @@ private:
     }
 
     void TickHatch(Runtime& r) {
-        const auto [sent, collected, skipped, missingCard, cardError] =
+        const auto [sent, collected, cancelled, skipped, missingCard, cardError] =
             hatchery_.Tick(r, hatchRun_.eggKinds, settingsSeen_.hatchCollect != 0, settingsSeen_.confirmWait);
         if (!cardError.empty() && !hatchCardWarned_) {
             hatchCardWarned_ = true;
@@ -417,11 +426,15 @@ private:
         local_.collected += static_cast<std::uint64_t>(collected);
         if (sent > 0) Note(F("workshop.log.hatch_sent", "Queued {0} eggs", {std::to_string(sent)}));
         if (collected > 0) Note(F("workshop.log.hatch_collected", "Collected {0} hatches", {std::to_string(collected)}));
+        if (cancelled > 0)
+            Note(F("workshop.log.hatch_cancelled", "Detected {0} manually canceled eggs. They will not be queued again this run",
+                {std::to_string(cancelled)}));
         // Eggs without cards are skipped and the run goes on collecting; they go out once cards are added.
         // Counted only with the home loaded, and logged once each time skipping starts, not every check.
         if (!local_.stakes.empty()) {
             if (skipped > 0 && local_.cardSkipped == 0) {
-                Note(F("workshop.hatch.card_skipped", "{0} eggs skipped for lack of catch cards", {std::to_string(skipped)}));
+                Note(F("workshop.hatch.card_skipped", "{0} eggs skipped for lack of catch cards. Change the default capture card",
+                    {std::to_string(skipped)}));
                 Log("skipping " + std::to_string(skipped) + " eggs: no catch card " + std::to_string(missingCard) + " left",
                     CABBIRD_CORE_LOG_LEVEL_V1_INFO);
             }
@@ -521,7 +534,7 @@ private:
         switch (command.kind) {
         case Kind::StartHatch:
             hatchRun_ = settingsSeen_ = command.settings;
-            hatchery_.Reset();
+            hatchery_.Begin();
             local_.cardSkipped = 0;
             hatchCardWarned_ = false;
             nextTick_ = {};
@@ -709,7 +722,8 @@ private:
             Text(F("workshop.hatch.running", "Running, {0} eggs queued", {std::to_string(shown_.hatched)}));
             if (shown_.cardSkipped > 0) {
                 SameLine();
-                Text(F("workshop.hatch.card_skipped", "{0} eggs skipped for lack of catch cards", {std::to_string(shown_.cardSkipped)}));
+                Text(F("workshop.hatch.card_skipped", "{0} eggs skipped for lack of catch cards. Change the default capture card",
+                    {std::to_string(shown_.cardSkipped)}));
             }
         }
         if (shown_.stakes.empty()) Text(T("workshop.hatch.no_stake", "No hatch stake in the home"));

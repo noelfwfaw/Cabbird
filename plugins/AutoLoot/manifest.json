@@ -66,6 +66,14 @@
       "minVersion": 1
     },
     {
+      "id": "cabbird.profile",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.json",
+      "minVersion": 1
+    },
+    {
       "id": "cabbird.ipc",
       "minVersion": 1
     }
@@ -80,7 +88,8 @@
     "configuration",
     "scheduler",
     "input",
-    "ipc"
+    "ipc",
+    "json"
   ],
   "id": "cabbird.auto-loot",
   "name": "Auto Loot",

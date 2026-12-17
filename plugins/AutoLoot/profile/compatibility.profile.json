@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "game": "ap",
+  "module": "GameAssembly.dll",
+  "section": "il2cpp",
+  "contract": "cabbird.auto-loot.v1",
+  "layout": {
+    "stateMessage": 9133
+  },
+  "symbols": []
+}
