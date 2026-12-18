@@ -5,6 +5,7 @@
 #include "cabbird/sdk/localization.hpp"
 #include "cabbird/plugin_support/feature_hotkeys.hpp"
 #include "cabbird/plugin_support/home_names.hpp"
+#include "cabbird/plugin_support/lua.hpp"
 
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -351,9 +352,6 @@ static_assert(StableCategoryFor(0, 4009, true) == NamedCategory::Food);
 static_assert(StableCategoryFor(0, 4010, true) == NamedCategory::Food);
 struct Context;
 std::shared_ptr<const TargetDisplayText> BuildTargetDisplayText(Context& c, const Target& target);
-bool IsKiboEgg(const Target& target) {
-    return target.kind == "KiboEgg" || target.kind == "KiboEggI";
-}
 bool IsKnownCategory(const Target& target, NamedCategory category) {
     if (IsShrubTarget(target)) return category == NamedCategory::Shrub;
     return StableCategoryFor(target.spawnerId, target.collectionId, target.official) == category;
@@ -482,6 +480,8 @@ struct Context {
     std::string lastPlayerSnapshotFailure;
     std::array<double, 3> requested{}, departure{};
     Clock::time_point deadline{}, settled{};
+    cabbird::plugins::LuaBridge eggUi;
+    Clock::time_point eggPopupUntil{}, nextEggCheck{};
     // Per-target retry state: a failed native read is retried before the target is skipped, and a
     // run of consecutive failures stops the route so it cannot spin through a broken world.
     std::uint32_t attempts{};
@@ -1456,6 +1456,7 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
             c.game.phase = Phase::Interacting;
             target.route = RouteState::Interacting; Changed(c, RouteQueueIndex(c));
             c.deadline = now + std::chrono::seconds(10);
+            if (IsKiboEgg(target)) c.eggPopupUntil = c.deadline;
             c.hitsIssued = c.collector.LastHitCollection() ? 1 : 0;
             c.nextHit = now + std::chrono::milliseconds(300);
         } else if (action == InteractionState::Unavailable) {
@@ -1519,7 +1520,31 @@ CabbirdStatusV1 ExecuteEntry(void* raw, const CabbirdIl2CppApiV1* api) noexcept 
     try {
         if (!api || api->struct_size < sizeof(*api) || api->api_version != 1)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
-        return Execute(*static_cast<Work*>(raw), *api);
+        auto& work = *static_cast<Work*>(raw);
+        auto& c = *work.context;
+        const auto now = Clock::now();
+        if (now < c.eggPopupUntil && now >= c.nextEggCheck) {
+            c.nextEggCheck = now + std::chrono::milliseconds(250);
+            const il2cpp::Context runtime(*api);
+            constexpr auto closeEgg = R"lua(
+                local page = "pageGetPetEgg"
+                if L_UI and L_UI:checkPageOpen(page) and L_UI:close(page) ~= false then
+                    return "closed"
+                end
+            )lua";
+            std::vector<std::string> values;
+            std::string error;
+            if (!c.eggUi.Bind(runtime, error) || !c.eggUi.Started(runtime, error) ||
+                !c.eggUi.Evaluate(runtime, closeEgg, values, error)) {
+                if (c.core && c.core->log && !error.empty())
+                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(error));
+                c.eggPopupUntil = {};
+            } else if (!values.empty() && values.front() == "closed") {
+                c.eggPopupUntil = {};
+            }
+        }
+        if (work.command == Command::None && !Executing(c.game.phase)) return Ok();
+        return Execute(work, *api);
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
 CabbirdStatusV1 CABBIRD_CALL RuntimeEntry(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
@@ -1538,6 +1563,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         ApplyLatestPlayerSample(c);
         if (!c.hotkeys.Update()) Fail(c, Failure::Services, "Collection feature hotkeys could not be applied");
         const auto command = c.command.exchange(Command::None);
+        if (command == Command::Stop || command == Command::Scan) c.eggPopupUntil = {};
 
         if (command == Command::Stop) {
             c.hold.End();
@@ -1571,7 +1597,11 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         }
         // A pending manual teleport has to get past this idle shortcut, because it is handled below
         // and does not go through the route state machine.
-        if (command == Command::None && !Executing(c.game.phase) && !c.manualRequested.load()) { Publish(c); return; }
+        if (command == Command::None && !Executing(c.game.phase) && !c.manualRequested.load()) {
+            // The last egg can open its reward page after the route has already completed.
+            const auto now = Clock::now();
+            if (now >= c.eggPopupUntil || now < c.nextEggCheck) { Publish(c); return; }
+        }
         if (!c.collector.Available()) { Fail(c, Failure::Profile); ScanLog(c); Publish(c); return; }
         CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
         const auto playerStatus = c.player->snapshot(c.player->user, &player);

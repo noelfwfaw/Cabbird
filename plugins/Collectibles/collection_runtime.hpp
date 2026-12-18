@@ -235,6 +235,9 @@ template<class T> bool StructValue(const Runtime& runtime, const Method* method,
 } // namespace collectibles
 #include "collection_catalog.hpp"
 namespace collectibles {
+inline bool IsKiboEgg(const Target& target) {
+    return target.kind == "KiboEgg" || target.kind == "KiboEggI";
+}
 inline bool ClassifyTarget(Target& target, const CatalogEntry* entry, PickupKind native = PickupKind::None) {
     if (target.chest) return true;
     if (entry) {
@@ -244,7 +247,7 @@ inline bool ClassifyTarget(Target& target, const CatalogEntry* entry, PickupKind
         return true;
     }
     if (native != PickupKind::None) { target.nativePickup = native; return true; }
-    return target.kind == "Oculus" || target.kind == "KiboEgg" || target.kind == "KiboEggI";
+    return target.kind == "Oculus" || IsKiboEgg(target);
 }
 
 class Collector final {
@@ -653,10 +656,8 @@ public:
     bool StopReceipt() { return receipt_.Stop(); }
     CompletionState Completion(const Runtime& runtime, const Target& target, bool* transient = nullptr) const {
         if (transient) *transient = false;
-        Object *world{}, *map{}, *local{}, *manager{};
-        if (!WorldState(runtime, world, map, local, manager)) return CompletionState::Unavailable;
-        std::int32_t current{};
-        if (!Value(runtime, Get(Call::WorldId), world, nullptr, current) || current != worldId_) return CompletionState::Unavailable;
+        auto* map = CurrentMap(runtime);
+        if (!map) return CompletionState::Unavailable;
         const auto state = ServerCompletion(runtime, map, target.mapId);
         if (state == CompletionState::Unavailable && transient) *transient = true;
         return state;
@@ -720,6 +721,12 @@ public:
         return result;
     }
 private:
+    Object* CurrentMap(const Runtime& runtime) const {
+        Object *world{}, *map{}, *local{}, *manager{};
+        if (!WorldState(runtime, world, map, local, manager)) return nullptr;
+        std::int32_t current{};
+        return Value(runtime, Get(Call::WorldId), world, nullptr, current) && current == worldId_ ? map : nullptr;
+    }
     CompletionState ServerCompletion(const Runtime& runtime, Object* map, std::int32_t id, bool* noData = nullptr) const {
         if (noData) *noData = false;
         Object* server{};
@@ -746,6 +753,30 @@ public:
             interactionDetails_ = details.str();
             return state;
         };
+        // Eggs use the map's normal interaction even when no pickup button is registered.
+        if (IsKiboEgg(target)) {
+            auto* map = CurrentMap(runtime);
+            const auto* interact = Member(runtime, map, "TryInteractObject",
+                {"System.Int32", "System.Int32", "System.Boolean", "Protocal.Cs.WorldObjInteractType",
+                 "System.Boolean", "Azur.Gameplay.Core.Net.OnNetMsgCallback", "System.Int32", "System.Int32",
+                 "Protocal.Cs.ExtWorldContext", "System.UInt32", "System.UInt32"}, "System.Void");
+            if (!interact) return finish(InteractionState::Unavailable, "egg map interaction unavailable");
+            const auto& api = runtime.Functions();
+            auto* type = api.il2cpp_type_get_object(api.il2cpp_method_get_param(interact, 3));
+            auto* name = api.il2cpp_string_new("InteractNormal");
+            void* parseArgs[]{type, name};
+            std::int32_t normal{}, id = target.mapId, zero{};
+            if (!type || !name || !Value(runtime, Get(Call::EnumParse), nullptr, parseArgs, normal))
+                return finish(InteractionState::Unavailable, "WorldObjInteractType.InteractNormal unavailable");
+            bool off{};
+            std::uint32_t zero32{};
+            void* args[]{&id, &zero, &off, &normal, &off, nullptr, &zero, &zero, nullptr, &zero32, &zero32};
+            Object* ignored{};
+            receipt_.Arm(id);
+            if (!Invoke(runtime, interact, map, args, ignored))
+                return finish(InteractionState::Unavailable, "egg map interaction failed");
+            return finish(InteractionState::Accepted, "egg pickup dispatched; awaiting server completion");
+        }
         if (target.kind == "PuzzleChestItem" && puzzleMap_ == target.mapId && puzzleGraphs_)
             return finish(FinishPuzzle(runtime, target.mapId, details), "native puzzle completion flow");
         Object* manager{};
