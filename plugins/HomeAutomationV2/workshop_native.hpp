@@ -46,6 +46,7 @@ using Clock = std::chrono::steady_clock;
 // Game configuration supplied by the package Profile.
 struct Layout {
     std::int32_t cookGroup{}, cookShopGroup{}, workbenchGroup{}, studioGroup{}, goodsTab{}, goodsItemType{};
+    std::int32_t elementFurnaceGroup{};
 };
 
 struct Material {
@@ -702,6 +703,7 @@ struct OrderResult {
     Outcome outcome{};
     int confirmedKey{}, confirmedUnits{}, refusedKey{}, collected{}, sentKey{}, sentUnits{};
     std::string confirmedSite;
+    std::size_t sentIndex{};
 };
 
 inline std::vector<int> Numbers(const std::string& text, char separator) {
@@ -1097,7 +1099,8 @@ public:
         // Full: every queue is taken, orders wait. Idle: a queue is free but no order can go now.
         if (!room) { result.outcome = Outcome::Full; return result; }
         const auto steadyNow = Clock::now();
-        for (const auto& [order, wanted] : orders) {
+        for (std::size_t index = 0; index < orders.size(); ++index) {
+            const auto& [order, wanted] = orders[index];
             if (wanted <= 0 || refused_.contains(order.key) || order.items.empty()) continue;
             if (smart && smartCooldown_.contains(order.key) && steadyNow < smartCooldown_.at(order.key)) continue;
             int bagUnits = wanted;
@@ -1156,6 +1159,7 @@ public:
             Send(r, module, cook, building.guid, order, units);
             pending_ = Pending{order.key, units, order.items.front(), before, building.guid, prior, totalUnits,
                                static_cast<std::int64_t>(queued[bestIdx]), product, siteName, std::move(materials), Clock::now()};
+            result.sentIndex = index;
             result.sentKey = order.key;
             result.sentUnits = units;
             result.outcome = Outcome::Sent;
@@ -1651,6 +1655,60 @@ inline std::map<int, int> ComputeFreeBenchCapacity(Runtime& r, const std::vector
     return result;
 }
 
+struct ExchangePrices {
+    Object* exchange{};
+    const native::MethodInfo* price{};
+    std::map<int, int> basePriceByItem;
+    bool loadedBase{};
+
+    explicit ExchangePrices(Runtime& r, Object* store) {
+        try {
+            exchange = Call(r, store, "get_ExchangeModule", "Lens.Gameplay.UI.Home.HomeStoreModule_Exchange");
+            auto* info = exchange ? Call(r, exchange, "get_ExchangeInfoData", "Lens.Gameplay.UI.Home.HomeExchangeInfoData") : nullptr;
+            if (info && r.Read<bool>(info, "IsValid", "System.Boolean")) {
+                const auto* candidate = r.Method(r.Api().v1.il2cpp_object_get_class(exchange), "GetPriceAndStateByProductId",
+                    "System.Int32", {"System.Int32", "Lens.Gameplay.UI.Home.HomeStoreModule_Exchange.EExchangePriceState&"});
+                auto* stateType = candidate ? r.Api().il2cpp_class_from_type(r.Api().v1.il2cpp_method_get_param(candidate, 1)) : nullptr;
+                if (stateType && r.Matches(r.Api().v1.il2cpp_class_get_type(stateType), "@enum32")) price = candidate;
+            }
+        } catch (...) {}
+    }
+
+    int Unit(Runtime& r, int product, int item, int change, bool* estimated = nullptr) {
+        if (price) {
+            try {
+                std::int32_t state{};
+                const int value = r.Value<int>(r.Invoke(price, exchange, {&product, &state}));
+                if (value > 0) return value;
+            } catch (...) {}
+            if (!estimated) return 0;
+        }
+        if (estimated) *estimated = true;
+        if (exchange && !loadedBase) {
+            loadedBase = true;
+            try {
+                if (auto* dicField = r.TryField(r.Api().v1.il2cpp_object_get_class(exchange), "type2ItemIdTplDIc",
+                        "System.Collections.Generic.Dictionary<System.Int32,System.Collections.Generic.Dictionary<System.Int32,Azur.Gameplay.Table.TDHomeExchangeItem>>")) {
+                    if (auto* outer = r.Read<Object*>(exchange, dicField)) {
+                        for (auto* inner : r.Items(outer, 64)) {
+                            if (!inner) continue;
+                            for (auto* tpl : r.Items(inner, 4096)) {
+                                if (!tpl) continue;
+                                const int itemId = Int(r, tpl, "get_itemId");
+                                const int basePrice = Int(r, tpl, "get_price");
+                                if (itemId > 0 && basePrice > 0) basePriceByItem[itemId] = basePrice;
+                            }
+                        }
+                    }
+                }
+            } catch (...) {}
+        }
+        const auto it = basePriceByItem.find(item);
+        if (it == basePriceByItem.end()) return 0;
+        return static_cast<int>((static_cast<std::int64_t>(it->second) * std::max(0, 100 + change) + 50) / 100);
+    }
+};
+
 inline void ReadMarket(Runtime& r, const std::vector<Building>& craftBuildings, std::vector<Good>& goods,
                        GoodsChain& chain, bool running, Clock::time_point& nextBoardRequest) {
     auto* store = Store(r);
@@ -1680,37 +1738,7 @@ inline void ReadMarket(Runtime& r, const std::vector<Building>& craftBuildings, 
             demand[item] += count;
         }
     }
-    Object* exchange{};
-    const native::MethodInfo* price{};
-    std::map<int, int> basePriceByItem;
-    try {
-        exchange = Call(r, store, "get_ExchangeModule", "Lens.Gameplay.UI.Home.HomeStoreModule_Exchange");
-        auto* info = exchange ? Call(r, exchange, "get_ExchangeInfoData", "Lens.Gameplay.UI.Home.HomeExchangeInfoData") : nullptr;
-        if (info && r.Read<bool>(info, "IsValid", "System.Boolean")) {
-            const auto* candidate = r.Method(r.Api().v1.il2cpp_object_get_class(exchange), "GetPriceAndStateByProductId",
-                "System.Int32", {"System.Int32", "Lens.Gameplay.UI.Home.HomeStoreModule_Exchange.EExchangePriceState&"});
-            auto* stateType = candidate ? r.Api().il2cpp_class_from_type(r.Api().v1.il2cpp_method_get_param(candidate, 1)) : nullptr;
-            if (stateType && r.Matches(r.Api().v1.il2cpp_class_get_type(stateType), "@enum32")) price = candidate;
-        }
-        if (exchange && !price) {
-            if (auto* dicField = r.TryField(r.Api().v1.il2cpp_object_get_class(exchange), "type2ItemIdTplDIc",
-                    "System.Collections.Generic.Dictionary<System.Int32,System.Collections.Generic.Dictionary<System.Int32,Azur.Gameplay.Table.TDHomeExchangeItem>>")) {
-                if (auto* outer = r.Read<Object*>(exchange, dicField)) {
-                    for (auto* inner : r.Items(outer, 64)) {
-                        if (!inner) continue;
-                        for (auto* tpl : r.Items(inner, 4096)) {
-                            if (!tpl) continue;
-                            const int itemId = Int(r, tpl, "get_itemId");
-                            const int basePrice = Int(r, tpl, "get_price");
-                            if (itemId > 0 && basePrice > 0) basePriceByItem[itemId] = basePrice;
-                        }
-                    }
-                }
-            }
-        }
-    } catch (...) {
-        price = nullptr;
-    }
+    ExchangePrices prices(r, store);
     auto* bag = Bag(r);
     std::map<int, std::int64_t> queue;
     for (const auto& b : craftBuildings) {
@@ -1744,18 +1772,7 @@ inline void ReadMarket(Runtime& r, const std::vector<Building>& craftBuildings, 
         for (auto& material : g.materials)
             material.have = chain.stock[material.item];
         if (g.locked) continue;
-        if (exchange && price) {
-            try {
-                std::int32_t state{};
-                const int val = r.Value<int>(r.Invoke(price, exchange, {&g.id, &state}));
-                if (val > 0) g.sell = val;
-            } catch (...) {}
-        }
-        if (g.sell <= 0) {
-            if (const auto it = basePriceByItem.find(g.out); it != basePriceByItem.end()) {
-                g.sell = static_cast<int>((static_cast<std::int64_t>(it->second) * std::max(0, 100 + g.price) + 50) / 100);
-            }
-        }
+        g.sell = prices.Unit(r, g.id, g.out, g.price);
     }
     FillGoodsCraftable(goods, chain);
 }

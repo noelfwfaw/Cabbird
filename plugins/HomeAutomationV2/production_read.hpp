@@ -164,6 +164,115 @@ inline bool IsSelectMaterialMismatchTip(std::string_view text) {
 
 enum class DismissedTip { None, MissingSeed, SelectMaterialMismatch };
 
+inline std::string ReadUiPageName(Runtime& r, Object* page) {
+    if (!page) return {};
+    auto* cls = r.Api().v1.il2cpp_object_get_class(page);
+    for (const auto* getter : {"get_pageName", "get_name"}) {
+        try {
+            if (const auto* m = r.TryMethod(cls, getter, "System.String")) {
+                const auto s = mill::Text(r, r.Invoke(m, page));
+                if (!s.empty()) return s;
+            }
+        } catch (...) {}
+    }
+    for (const auto* fieldName : {"pageName", "name"}) {
+        try {
+            if (auto* f = r.TryField(cls, fieldName, "System.String")) {
+                const auto s = mill::Text(r, r.Read<Object*>(page, f));
+                if (!s.empty()) return s;
+            }
+        } catch (...) {}
+    }
+    return {};
+}
+
+inline bool CloseHomeLevelUp(Runtime& r, std::string* diag = nullptr) {
+    constexpr auto ui = "Azur.Gameplay.UI.UIManager";
+    constexpr auto pageType = "Lens.Gameplay.UI.PageHomeLevelUp";
+
+    bool flagShowing = false;
+    try {
+        auto* store = r.Invoke(r.Method(mill::HomeStore, "GetStore", mill::HomeStore, {}, true));
+        if (store) {
+            auto* level = mill::Call(r, store, "get_LevelModule", "Lens.Gameplay.UI.Home.HomeStoreModule_CultivationLevel");
+            if (level) flagShowing = r.Read<bool>(level, "_isHomeLevelUpPageShowing", "System.Boolean");
+        }
+    } catch (...) {}
+
+    auto* uiCls = r.Class(ui);
+    std::vector<std::int32_t> groups;
+    try {
+        if (auto* groupField = r.TryField(uiCls, "m_groupMode", "@ref", true)) {
+            if (Object* dict = r.Static<Object*>(groupField)) {
+                for (auto* key : r.Keys(dict, 32)) {
+                    if (key) groups.push_back(r.Value<std::int32_t>(key));
+                }
+            }
+        }
+    } catch (...) {}
+    if (groups.empty()) groups = {0, 1, 2, 3};
+
+    std::vector<Object*> pages;
+    if (const auto* getAll = r.TryMethod(uiCls, "GetAllPages",
+            "System.Collections.Generic.List<Azur.Gameplay.UI.Page>", {"Azur.Gameplay.EUIGroup"}, true)) {
+        for (std::int32_t group : groups) {
+            try {
+                for (auto* page : r.Items(r.Invoke(getAll, nullptr, {&group}), 64)) {
+                    if (page) pages.push_back(page);
+                }
+            } catch (...) {}
+        }
+    } else {
+        for (const auto* getter : {"GetShowedTopPage", "GetTopPage"}) {
+            const auto* m = r.TryMethod(uiCls, getter, "Azur.Gameplay.UI.Page", {"Azur.Gameplay.EUIGroup"}, true);
+            if (!m) continue;
+            for (std::int32_t group : groups) {
+                try {
+                    if (auto* page = r.Invoke(m, nullptr, {&group})) pages.push_back(page);
+                } catch (...) {}
+            }
+        }
+    }
+
+    bool found = false;
+    bool notShowed = false;
+    std::string lastPageName;
+    for (auto* page : pages) {
+        if (r.TypeName(page) != pageType) continue;
+        found = true;
+        const auto pageName = ReadUiPageName(r, page);
+        if (!pageName.empty()) {
+            lastPageName = pageName;
+            auto* nameObj = r.String(pageName);
+            if (!r.Value<bool>(r.Invoke(r.Method(ui, "IsPageShowed", "System.Boolean", {"System.String"}, true),
+                                         nullptr, {nameObj}))) {
+                notShowed = true;
+                continue;
+            }
+            bool immediate = false;
+            r.Invoke(r.Method(ui, "Close", "System.Void",
+                              {"System.String", "Azur.Gameplay.UI.UIOptions", "System.Action", "System.Boolean"}, true),
+                     nullptr, {nameObj, nullptr, nullptr, &immediate});
+            return true;
+        }
+        auto* pageCls = r.Api().v1.il2cpp_object_get_class(page);
+        if (const auto* closeSelf = r.TryMethod(pageCls, "CloseSelf", "System.Void")) {
+            r.Invoke(closeSelf, page);
+            return true;
+        }
+    }
+
+    if ((flagShowing || found) && diag) {
+        *diag = "flag=" + std::to_string(flagShowing ? 1 : 0) +
+                " groups=" + std::to_string(groups.size()) +
+                " pages=" + std::to_string(pages.size()) +
+                " found=" + std::to_string(found ? 1 : 0) +
+                " name=" + (lastPageName.empty() ? "-" : lastPageName) +
+                " hidden=" + std::to_string(notShowed ? 1 : 0);
+    }
+    return false;
+}
+
 inline DismissedTip CloseNetCommonTip(Runtime& r) {
     constexpr auto ui = "Azur.Gameplay.UI.UIManager";
     auto* name = r.String("pageNetCommonTip");
@@ -306,10 +415,9 @@ private:
 inline void ReadRecipes(Runtime& r, const Layout& layout, const workshop::Layout& cooking,
                         const std::vector<Object*>& builds, const std::vector<int>& selectedRecipes,
                         Snapshot& data) {
-    std::map<int, std::set<int>> sites;
-    const auto recipes = workshop::CookRecipes(r, cooking, sites, 0);
+    const auto recipes = workshop::CookRecipes(r, cooking, data.cookSites, 0);
     std::set<int> cookBuildingIds;
-    for (const auto& [id, bIds] : sites) cookBuildingIds.insert(bIds.begin(), bIds.end());
+    for (const auto& [id, bIds] : data.cookSites) cookBuildingIds.insert(bIds.begin(), bIds.end());
     std::set<int> selectedSet(selectedRecipes.begin(), selectedRecipes.end());
 
     for (const auto& entry : recipes)
@@ -333,6 +441,7 @@ inline void ReadRecipes(Runtime& r, const Layout& layout, const workshop::Layout
     }
 
     const auto& seeds = home_names::Shared().Seeds();
+    workshop::ExchangePrices prices(r, mill::Store(r));
     std::set<int> seenSelected;
     std::string recipeErrors;
     for (int recipeId : selectedRecipes) {
@@ -348,6 +457,15 @@ inline void ReadRecipes(Runtime& r, const Layout& layout, const workshop::Layout
                 if (!product) continue;
                 const auto reward = workshop::Entries(r, product, "get_rewardId");
                 if (reward.empty() || reward.front().second <= 0) continue;
+                Grade grade{q, mill::Have(r, bag, reward.front().first), static_cast<int>(queue[product] * reward.front().second), {}};
+                if (recipe->id == kSmallBoboCake && q != 1) {
+                    // Count existing stock and orders without planning ingredients for higher grades.
+                    snap.grades.push_back(std::move(grade));
+                    continue;
+                }
+                grade.product = product;
+                grade.sell = prices.Unit(r, product, reward.front().first, recipe->price, &grade.estimated);
+                grade.yield = reward.front().second;
                 std::map<int, int> qualities;
                 bool gradeOk = true;
                 for (const auto& group : recipe->groups) {
@@ -358,7 +476,6 @@ inline void ReadRecipes(Runtime& r, const Layout& layout, const workshop::Layout
                 if (!gradeOk) continue;
                 const auto materials = workshop::CookMaterials(r, *recipe, q, qualities);
                 if (materials.empty()) continue;
-                Grade grade{q, mill::Have(r, bag, reward.front().first), static_cast<int>(queue[product] * reward.front().second), {}};
                 for (const auto& material : materials) {
                     if (material.per <= 0 || material.have < 0) { gradeOk = false; break; }
                     for (const auto& group : recipe->groups) {
@@ -371,6 +488,13 @@ inline void ReadRecipes(Runtime& r, const Layout& layout, const workshop::Layout
                     }
                     if (!gradeOk) break;
                     Ingredient item{material.item, material.name, material.per, material.have};
+                    for (const auto& group : recipe->groups) {
+                        const int quality = qualities.at(group.group);
+                        if (group.items.at(quality) != material.item) continue;
+                        item.group = group.group;
+                        item.quality = quality;
+                        break;
+                    }
                     if (seeds.contains(material.item)) item.seed = seeds.at(material.item);
                     for (const auto& millRecipe : mills) {
                         for (const auto& crop : millRecipe.crops) {
@@ -390,7 +514,12 @@ inline void ReadRecipes(Runtime& r, const Layout& layout, const workshop::Layout
                     if (item.seed && !data.seeds.contains(item.seed)) item.seed = 0;
                     grade.ingredients.push_back(std::move(item));
                 }
-                if (gradeOk && !grade.ingredients.empty()) snap.grades.push_back(std::move(grade));
+                if (gradeOk && !grade.ingredients.empty()) {
+                    const auto matched = std::count_if(grade.ingredients.begin(), grade.ingredients.end(),
+                                                       [](const auto& item) { return item.group != 0; });
+                    if (static_cast<std::size_t>(matched) != recipe->groups.size()) grade.sell = 0;
+                    snap.grades.push_back(std::move(grade));
+                }
             }
             if (!snap.grades.empty()) data.recipes.push_back(std::move(snap));
             else recipeErrors += (recipeErrors.empty() ? "" : "; ") + recipe->name + ": no same-grade recipe";

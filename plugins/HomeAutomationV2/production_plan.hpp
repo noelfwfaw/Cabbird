@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cook_optimizer.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -15,6 +17,7 @@ using Count = std::int64_t;
 // Fallback crop yield per seed when per-seed drop metadata is unavailable.
 constexpr int kEstimatedYield = 4;
 constexpr int kHutStackCap = 999;
+constexpr int kSmallBoboCake = 1051;
 
 struct Seed {
     std::string name;
@@ -31,10 +34,13 @@ struct Ingredient {
     int seed{}; // No seed for a fixed or unsupported ingredient.
     int raw{}, input{1}, output{1}; // Crops consumed and items produced per mill job.
     int rawItem{}; // Raw crop item ID for mill jobs.
+    int group{}, quality{}; // Zero for ingredients excluded from the dish grade.
 };
 struct Grade {
     int quality{}, owned{}, queued{};
     std::vector<Ingredient> ingredients;
+    int product{}, sell{}, yield{1};
+    bool estimated{};
 };
 struct RecipeSnapshot {
     int id{};
@@ -63,16 +69,25 @@ struct Snapshot {
     std::map<int, Seed> seeds;
     std::vector<HutStack> hutStacks;
     std::vector<RecipeSnapshot> recipes;
+    std::map<int, std::set<int>> cookSites;
     std::vector<std::pair<int, std::string>> unlockedRecipes;
     int Fields() const { return growing + ripe + empty; }
 };
 
+struct CookBatch {
+    int base{};
+    double fraction{}, value{};
+    Count units{};
+    std::vector<Ingredient> ingredients;
+};
 struct RecipePlan {
     int id{};
     std::string name;
     int target{};
     Count owned{}, queued{}, shortage{};
     std::map<int, Count> possible, cook, future;
+    std::vector<CookBatch> batches;
+    bool missingPrice{};
 };
 struct MaterialDemand {
     int quality{}, item{};
@@ -90,9 +105,166 @@ struct Plan {
     std::vector<int> order;
     std::map<int, int> targetPlots;
     std::vector<int> targetOrder;
-    bool hasSchedule{};
+    bool hasSchedule{}, cookLimited{};
 };
 
+
+struct CropDemand {
+    Count crops{}, raw{};
+    double supply{}, perDish{};
+    bool continuous{};
+};
+
+// Plant each seed grade independently. Only cooking needs a complete set of ingredients.
+inline std::map<int, CropDemand> CropDemands(const Snapshot& data, const std::vector<RecipeGoal>& goals) {
+    struct MaterialNeed {
+        Count units{}, perDish{};
+        const Ingredient* item{};
+    };
+    std::map<std::pair<int, int>, MaterialNeed> materials;
+    std::map<int, CropDemand> crops;
+    for (const auto& recipe : data.recipes) {
+        const auto goal = std::find_if(goals.begin(), goals.end(), [&](const auto& g) { return g.recipe == recipe.id; });
+        if (goal == goals.end()) continue;
+        Count left = goal->target;
+        for (const auto& grade : recipe.grades) left -= Count(grade.owned) + grade.queued;
+        if (goal->target > 0 && left <= 0) continue;
+        for (const auto& grade : recipe.grades) {
+            for (const auto& item : grade.ingredients) {
+                if (item.per <= 0 || item.seed <= 0 || !data.seeds.contains(item.seed)) continue;
+                auto& need = materials[{item.seed, item.item}];
+                need.item = &item;
+                need.perDish += item.per;
+                if (goal->target == 0) crops[item.seed].continuous = true;
+                else need.units += left * item.per;
+            }
+        }
+    }
+    // Count each material's stock once, then convert its remaining orders back to raw crops.
+    for (const auto& [key, need] : materials) {
+        const auto& item = *need.item;
+        auto& crop = crops[item.seed];
+        const int input = std::max(1, item.input), output = std::max(1, item.output);
+        const Count have = Count(item.stock) + item.queued;
+        const Count missing = std::max<Count>(0, need.units - have);
+        crop.crops += ((missing + output - 1) / output) * input;
+        crop.raw = std::max<Count>(crop.raw, item.raw);
+        crop.supply += static_cast<double>(have) * input / output;
+        crop.perDish += static_cast<double>(need.perDish) * input / output;
+    }
+    return crops;
+}
+
+// Only ingredients in calculateNeedMaterial contribute to the weighted grade.
+// Keep the exact material order returned by GetDefaultGradeMaterials for ReqCook.
+inline void AllocateCooking(const Snapshot& data, Plan& plan, bool continuous, std::vector<Count>& remaining,
+                            std::map<int, Count>& available,
+                            std::map<std::pair<int, int>, MaterialDemand>& demands) {
+    struct Candidate {
+        std::size_t recipe{};
+        int base{};
+        double fraction{}, value{};
+        std::vector<const Ingredient*> items;
+    };
+    std::vector<Candidate> options;
+    for (std::size_t i = 0; i < data.recipes.size(); ++i) {
+        const auto& recipe = data.recipes[i];
+        auto& rp = plan.recipes[i];
+        if ((rp.target == 0) != continuous || (!continuous && !remaining[i])) continue;
+        const Grade* first = nullptr;
+        std::map<int, double> prices;
+        for (const auto& grade : recipe.grades) {
+            if (grade.ingredients.empty()) continue;
+            if (!first) first = &grade;
+            if (grade.sell > 0) prices[grade.quality] = double(grade.sell) * grade.yield;
+            else rp.missingPrice = true;
+        }
+        if (!first || rp.missingPrice) continue;
+
+        std::vector<std::vector<const Ingredient*>> slots;
+        for (const auto& item : first->ingredients) {
+            auto& choices = slots.emplace_back();
+            if (!item.group) {
+                if (item.item > 0 && item.per > 0 && available.contains(item.item) && available.at(item.item) >= item.per)
+                    choices.push_back(&item);
+            } else {
+                for (const auto& grade : recipe.grades) {
+                    for (const auto& alt : grade.ingredients) {
+                        if (alt.group != item.group || alt.per != item.per || alt.per <= 0 ||
+                            alt.item <= 0 || !available.contains(alt.item) || available.at(alt.item) < alt.per)
+                            continue;
+                        if (std::none_of(choices.begin(), choices.end(), [&](auto* p) { return p->item == alt.item; }))
+                            choices.push_back(&alt);
+                    }
+                }
+            }
+            if (choices.empty()) break;
+        }
+        if (slots.back().empty()) continue;
+        std::vector<const Ingredient*> picked;
+        const auto enumerate = [&](auto&& self, Count stars, Count weight) -> void {
+            if (picked.size() < slots.size()) {
+                for (const auto* item : slots[picked.size()]) {
+                    picked.push_back(item);
+                    self(self, stars + Count(item->per) * item->quality, weight + (item->group ? item->per : 0));
+                    picked.pop_back();
+                }
+                return;
+            }
+            const int base = weight ? static_cast<int>(stars / weight) : first->quality;
+            const double fraction = weight ? static_cast<double>(stars % weight) / static_cast<double>(weight) : 0;
+            if (!prices.contains(base) || (fraction && !prices.contains(base + 1))) return;
+            // Client FoodGradeResult.Fraction is an estimate, not a confirmed upgrade.
+            double value = prices.at(base);
+            if (fraction) value += (prices.at(base + 1) - value) * fraction;
+            options.push_back({i, base, fraction, value, picked});
+        };
+        enumerate(enumerate, 0, 0);
+    }
+    if (options.empty()) return;
+    std::stable_sort(options.begin(), options.end(), [](const auto& a, const auto& b) {
+        if (a.value != b.value) return a.value > b.value;
+        return a.fraction < b.fraction;
+    });
+
+    std::map<int, std::size_t> rows;
+    std::vector<Count> capacity;
+    std::vector<cooking::Choice> choices;
+    for (const auto& option : options) {
+        auto& col = choices.emplace_back();
+        col.value = option.value;
+        const auto require = [&](int key, Count have, int per) {
+            const auto [it, added] = rows.emplace(key, capacity.size());
+            if (added) capacity.push_back(have);
+            for (auto& [row, units] : col.needs) {
+                if (row != it->second) continue;
+                units += per;
+                return;
+            }
+            col.needs.emplace_back(it->second, per);
+        };
+        if (!continuous) require(-plan.recipes[option.recipe].id, remaining[option.recipe], 1);
+        for (const auto* item : option.items) require(item->item, available.at(item->item), item->per);
+    }
+    const auto solution = cooking::Allocate(choices, capacity);
+    plan.cookLimited |= solution.limited;
+    for (std::size_t j = 0; j < options.size(); ++j) {
+        const Count units = solution.units[j];
+        if (!units) continue;
+        const auto& pick = options[j];
+        auto& rp = plan.recipes[pick.recipe];
+        if (!continuous) remaining[pick.recipe] -= units;
+        rp.cook[pick.base] += units;
+        CookBatch batch{pick.base, pick.fraction, pick.value, units, {}};
+        for (const auto* item : pick.items) {
+            if (auto ait = available.find(item->item); ait != available.end()) ait->second -= units * item->per;
+            const int q = item->group ? item->quality : pick.base;
+            if (auto dit = demands.find({q, item->item}); dit != demands.end()) dit->second.need += units * item->per;
+            batch.ingredients.push_back(*item);
+        }
+        rp.batches.push_back(std::move(batch));
+    }
+}
 
 inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoal>& goals,
                     const std::vector<int>& prioritySeeds, bool prioritize) {
@@ -148,9 +320,10 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
                         committedSeed[item.seed] = plan.sow.contains(item.seed) ? plan.sow.at(item.seed) : 0;
                 }
                 weight[key] += std::max(1, item.per);
-                auto& d = demandMap[{grade.quality, key}];
+                const int demandGrade = item.group ? item.quality : grade.quality;
+                auto& d = demandMap[{demandGrade, key}];
                 if (d.name.empty()) {
-                    d.quality = grade.quality;
+                    d.quality = demandGrade;
                     d.item = key;
                     d.name = item.name;
                     d.stock = origDirect[key];
@@ -262,12 +435,12 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
                     usedCrop[item.seed] += (jobs - millNow) * in;
                     if (millNow > 0) {
                         plan.grind[item.seed] += millNow;
-                        demandMap[{quality, key}].millJobs += millNow;
+                        demandMap[{item.group ? item.quality : quality, key}].millJobs += millNow;
                         availDirect[item.rawItem] -= millNow * in;
                     }
                 }
             }
-            demandMap[{quality, key}].need += (cookPortions + futurePortions) * item.per;
+            demandMap[{item.group ? item.quality : quality, key}].need += (cookPortions + futurePortions) * item.per;
         }
     };
 
@@ -323,17 +496,21 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
         return nullptr;
     };
 
+    for (std::size_t i = 0; i < data.recipes.size(); ++i)
+        for (const auto& grade : data.recipes[i].grades)
+            plan.recipes[i].possible[grade.quality] = gradePossible(grade.quality, grade);
+
+    AllocateCooking(data, plan, false, remaining, availDirect, demandMap);
     for (int q = 5; q >= 1; --q) {
-        // 1. Finite-target recipes in user order
+        // Reserve outstanding finite goals, including milling, before continuous cooking.
         for (std::size_t i = 0; i < data.recipes.size(); ++i) {
             auto& rp = plan.recipes[i];
             if (rp.target <= 0) continue;
             const auto* grade = findGrade(data.recipes[i], q);
             if (!grade) continue;
             const Count possible = gradePossible(q, *grade);
-            rp.possible[q] = possible;
+            rp.cook.try_emplace(q, 0);
             if (remaining[i] <= 0 || grade->ingredients.empty()) {
-                rp.cook[q] = 0;
                 rp.future[q] = 0;
                 continue;
             }
@@ -341,21 +518,24 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
             const Count portions = std::min(remaining[i], capacity);
             const Count cook = std::min(portions, possible);
             const Count future = portions - cook;
-            rp.cook[q] = cook;
+            rp.cook[q] += cook;
+            if (cook) rp.batches.push_back({q, 0, 0, cook, grade->ingredients});
             rp.future[q] = future;
             remaining[i] -= portions;
             commitGrade(q, *grade, cook, future);
             allocateGradeSlots(*grade, portions);
         }
+    }
 
-        // 2. Continuous recipes (target == 0) share remaining supplies fairly
+    AllocateCooking(data, plan, true, remaining, availDirect, demandMap);
+    for (int q = 5; q >= 1; --q) {
+        // Keep fair sharing for unpriced recipes and future production.
         std::vector<std::size_t> contIndices;
         for (std::size_t i = 0; i < data.recipes.size(); ++i) {
             if (plan.recipes[i].target != 0) continue;
             const auto* grade = findGrade(data.recipes[i], q);
             if (!grade) continue;
-            plan.recipes[i].possible[q] = gradePossible(q, *grade);
-            plan.recipes[i].cook[q] = 0;
+            plan.recipes[i].cook.try_emplace(q, 0);
             plan.recipes[i].future[q] = 0;
             if (!grade->ingredients.empty()) contIndices.push_back(i);
         }
@@ -367,6 +547,7 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
             Count minCan = std::numeric_limits<Count>::max();
             for (std::size_t idx : contIndices) {
                 const auto* grade = findGrade(data.recipes[idx], q);
+                if (!plan.recipes[idx].missingPrice) continue;
                 const Count can = gradePossible(q, *grade);
                 if (can > 0) {
                     active.push_back(idx);
@@ -385,6 +566,12 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
                 progressed = true;
             }
             if (!progressed) break;
+        }
+
+        for (std::size_t idx : contIndices) {
+            auto& rp = plan.recipes[idx];
+            if (rp.missingPrice && rp.cook[q])
+                rp.batches.push_back({q, 0, 0, rp.cook[q], findGrade(data.recipes[idx], q)->ingredients});
         }
 
         // 2b. Fairly allocate future portions
@@ -509,138 +696,55 @@ inline Plan Preview(const Snapshot& data, int trees, const std::vector<RecipeGoa
         }
 
         if (remPlots > 0 && plan.targetOrder.size() < 11) {
-            struct OnlineGrade {
-                int quality{};
-                const Grade* grade{};
-            };
-            struct KeyConv {
-                int seed{};
-                int input{1}, output{1};
-            };
-            std::vector<OnlineGrade> viable;
-            std::map<int, Count> oWeight, oDirect, oQueue, oMaxItems, oSeedCrops, oRawStock;
-            std::map<int, KeyConv> oKeySeed;
+            const auto demand = CropDemands(data, goals);
+            int horizonSec = 60;
+            for (const auto& [id, crop] : demand)
+                horizonSec = std::max(horizonSec, data.seeds.at(id).growSec);
 
-            for (std::size_t ri = 0; ri < data.recipes.size(); ++ri) {
-                const auto& r = data.recipes[ri];
-                const auto& rp = plan.recipes[ri];
-                if (rp.target > 0 && rp.shortage <= 0) continue;
-                for (const auto& g : r.grades) {
-                    if (g.ingredients.empty()) continue;
-                    std::map<int, std::pair<Count, Count>> req;
-                    bool ok = true;
-                    for (const auto& item : g.ingredients) {
-                        if (item.per <= 0) { ok = false; break; }
-                        const int key = itemKey(g.quality, item);
-                        oDirect[key] = item.stock;
-                        oQueue[key] = item.queued;
-                        auto& rc = req[key];
-                        rc.first += item.per;
-                        if (item.seed > 0) {
-                            if (!data.seeds.contains(item.seed)) { ok = false; break; }
-                            const auto& s = data.seeds.at(item.seed);
-                            if (s.stock() + s.planted <= 0) { ok = false; break; }
-                            oRawStock[item.seed] = std::max<Count>(oRawStock[item.seed], item.raw);
-                            const Count availCrops = item.raw + (Count(s.planted) + s.stock()) * s.yield();
-                            const Count sup = item.stock + item.queued +
-                                              (availCrops / std::max(1, item.input)) * std::max(1, item.output);
-                            rc.second = std::max(rc.second, sup);
-                        } else {
-                            if (item.stock + item.queued < item.per) { ok = false; break; }
-                            rc.second = std::max(rc.second, Count(item.stock) + item.queued);
-                        }
-                    }
-                    if (!ok) continue;
-                    Count maxP = std::numeric_limits<Count>::max();
-                    for (const auto& [k, rc] : req) maxP = std::min(maxP, rc.second / rc.first);
-                    if (rp.target > 0) maxP = std::min(maxP, rp.shortage);
-                    if (maxP <= 0) continue;
-                    viable.push_back({g.quality, &g});
-                    for (const auto& item : g.ingredients) {
-                        const int key = itemKey(g.quality, item);
-                        oWeight[key] += std::max(1, item.per);
-                        oMaxItems[key] += maxP * item.per;
-                        if (item.seed > 0) oKeySeed[key] = {item.seed, std::max(1, item.input), std::max(1, item.output)};
+            std::map<int, int> recPlots;
+            while (remPlots > 0) {
+                int choice{};
+                double lowestRatio = std::numeric_limits<double>::max();
+                for (const auto& [id, crop] : demand) {
+                    if (plan.targetPlots.contains(id)) continue;
+                    const auto& seed = data.seeds.at(id);
+                    const int assigned = recPlots.contains(id) ? recPlots.at(id) : 0;
+                    if (!assigned && plan.targetOrder.size() + recPlots.size() >= 11) continue;
+                    if (assigned >= seed.planted + seed.stock()) continue;
+                    if (!crop.continuous && crop.raw + Count(assigned) * seed.yield() >= crop.crops) continue;
+                    const double cycles = seed.growSec > 0 ? static_cast<double>(horizonSec) / seed.growSec : 1.0;
+                    const double ratio = (crop.supply + crop.raw + assigned * cycles * seed.yield()) / crop.perDish;
+                    if (ratio < lowestRatio) {
+                        lowestRatio = ratio;
+                        choice = id;
                     }
                 }
+                if (!choice) break;
+                ++recPlots[choice];
+                --remPlots;
             }
 
-            if (!viable.empty()) {
-                for (const auto& [key, conv] : oKeySeed) {
-                    const Count needItems = std::max<Count>(0, oMaxItems[key] - oDirect[key] - oQueue[key]);
-                    const Count jobs = (needItems + conv.output - 1) / conv.output;
-                    oSeedCrops[conv.seed] += jobs * conv.input;
-                }
-                int horizonSec = 60;
-                for (const auto& vg : viable) {
-                    for (const auto& item : vg.grade->ingredients) {
-                        if (item.seed > 0 && data.seeds.contains(item.seed))
-                            horizonSec = std::max(horizonSec, data.seeds.at(item.seed).growSec);
-                    }
-                }
-                const auto cycles = [&](int seedId) -> double {
-                    const int gs = data.seeds.at(seedId).growSec;
-                    return gs > 0 ? std::max(1.0, static_cast<double>(horizonSec) / static_cast<double>(gs)) : 1.0;
-                };
-
-                std::map<int, int> recPlots;
-                while (remPlots > 0) {
-                    int choice{};
-                    double lowestRatio = std::numeric_limits<double>::max();
-                    for (const auto& vg : viable) {
-                        for (const auto& item : vg.grade->ingredients) {
-                            if (item.seed <= 0 || !data.seeds.contains(item.seed)) continue;
-                            if (plan.targetPlots.contains(item.seed)) continue;
-                            const auto& seed = data.seeds.at(item.seed);
-                            const int assigned = recPlots.contains(item.seed) ? recPlots.at(item.seed) : 0;
-                            if (assigned == 0 && plan.targetOrder.size() + recPlots.size() >= 11) continue;
-                            const Count needCrops = std::max<Count>(0, oSeedCrops[item.seed] -
-                                (oRawStock.contains(item.seed) ? oRawStock.at(item.seed) : 0));
-                            const int y = seed.yield();
-                            const Count maxByCrops = (needCrops + y - 1) / y;
-                            const Count maxPlots = std::min<Count>(
-                                {Count(plan.rotation), Count(seed.planted) + seed.stock(), maxByCrops});
-                            if (assigned >= maxPlots) continue;
-
-                            const int key = itemKey(vg.quality, item);
-                            const double rawBase = oRawStock.contains(item.seed) ? static_cast<double>(oRawStock.at(item.seed)) : 0.0;
-                            const double effCrops = rawBase + static_cast<double>(assigned) * y * cycles(item.seed);
-                            const double effSup = static_cast<double>(oDirect[key] + oQueue[key]) +
-                                                  (effCrops / std::max(1, item.input)) * std::max(1, item.output);
-                            const double ratio = effSup / static_cast<double>(std::max<Count>(1, oWeight[key]));
-                            if (ratio < lowestRatio) {
-                                lowestRatio = ratio;
-                                choice = item.seed;
-                            }
-                        }
-                    }
-                    if (!choice) break;
-                    ++recPlots[choice];
-                    --remPlots;
-                }
-
-                std::vector<int> chosen;
-                chosen.reserve(recPlots.size());
-                for (const auto& [seedId, cnt] : recPlots)
-                    if (cnt > 0) chosen.push_back(seedId);
-                std::sort(chosen.begin(), chosen.end(), [&](int a, int b) {
-                    const int ga = data.seeds.at(a).growSec;
-                    const int gb = data.seeds.at(b).growSec;
-                    if (ga != gb) return ga > gb;
-                    if (recPlots.at(a) != recPlots.at(b)) return recPlots.at(a) > recPlots.at(b);
-                    return a < b;
-                });
-                for (int seedId : chosen) {
-                    const int tp = recPlots.at(seedId);
-                    plan.targetPlots[seedId] = tp;
-                    plan.targetOrder.push_back(seedId);
-                    const auto& seed = data.seeds.at(seedId);
-                    const int need = std::max(0, tp - seed.planted);
-                    const int sowAmt = static_cast<int>(std::min<Count>({Count(need), seed.stock(), Count(kHutStackCap)}));
-                    if (sowAmt > 0) {
-                        plan.sow[seedId] = sowAmt;
-                        plan.order.push_back(seedId);
-                    }
+            std::vector<int> chosen;
+            chosen.reserve(recPlots.size());
+            for (const auto& [seedId, cnt] : recPlots)
+                if (cnt > 0) chosen.push_back(seedId);
+            std::sort(chosen.begin(), chosen.end(), [&](int a, int b) {
+                const int ga = data.seeds.at(a).growSec;
+                const int gb = data.seeds.at(b).growSec;
+                if (ga != gb) return ga > gb;
+                if (recPlots.at(a) != recPlots.at(b)) return recPlots.at(a) > recPlots.at(b);
+                return a < b;
+            });
+            for (int seedId : chosen) {
+                const int tp = recPlots.at(seedId);
+                plan.targetPlots[seedId] = tp;
+                plan.targetOrder.push_back(seedId);
+                const auto& seed = data.seeds.at(seedId);
+                const int need = std::max(0, tp - seed.planted);
+                const int sowAmt = static_cast<int>(std::min<Count>({Count(need), seed.stock(), Count(kHutStackCap)}));
+                if (sowAmt > 0) {
+                    plan.sow[seedId] = sowAmt;
+                    plan.order.push_back(seedId);
                 }
             }
         }
@@ -712,137 +816,21 @@ inline OfflinePlan PlanOffline(const Snapshot& data, int trees, const std::vecto
         return out;
     }
 
-    // 2. Collect viable recipe grades and compute per-seed crop ceilings from grade bottlenecks.
-    const auto findGoalTarget = [&](int recipeId) {
-        for (const auto& g : goals)
-            if (g.recipe == recipeId) return std::max(0, g.target);
-        return 0;
-    };
-
-    std::map<std::pair<int, std::string>, int> synthKeys;
-    int nextSynthKey = -1;
-    const auto itemKey = [&](int quality, const Ingredient& item) {
-        if (item.item > 0) return item.item;
-        const auto k = std::make_pair(quality, item.name);
-        if (const auto it = synthKeys.find(k); it != synthKeys.end()) return it->second;
-        return synthKeys[k] = nextSynthKey--;
-    };
-
-    struct ViableGrade {
-        int quality{};
-        const Grade* grade{};
-        Count maxPortions{};
-    };
-    struct KeyConv {
-        int seed{};
-        int input{1}, output{1};
-    };
-    std::vector<ViableGrade> viableGrades;
-    std::map<int, Count> weight, baseDirect, baseQueue, totalMaxItems;
-    std::map<int, Count> rawStock, maxSeedCrops;
-    std::map<int, KeyConv> keySeed;
-
-    for (const auto& r : data.recipes) {
-        const int target = findGoalTarget(r.id);
-        Count owned{}, queued{};
-        for (const auto& g : r.grades) {
-            owned += g.owned;
-            queued += g.queued;
-        }
-        const Count shortage = target > 0 ? std::max<Count>(0, target - owned - queued) : 0;
-        if (target > 0 && shortage <= 0) continue;
-
-        for (const auto& g : r.grades) {
-            if (g.ingredients.empty()) continue;
-            struct GroupCap {
-                Count per{};
-                Count maxSup{};
-            };
-            std::map<int, GroupCap> req;
-            bool ok = true;
-            for (const auto& item : g.ingredients) {
-                if (item.per <= 0) {
-                    ok = false;
-                    break;
-                }
-                const int key = itemKey(g.quality, item);
-                baseDirect[key] = item.stock;
-                baseQueue[key] = item.queued;
-                auto& gc = req[key];
-                gc.per += item.per;
-                if (item.seed > 0) {
-                    if (!data.seeds.contains(item.seed) || data.seeds.at(item.seed).stock() <= 0) {
-                        ok = false;
-                        break;
-                    }
-                    const auto& s = data.seeds.at(item.seed);
-                    rawStock[item.seed] = std::max<Count>(rawStock[item.seed], item.raw);
-                    const Count seedMax = std::min<Count>(kHutStackCap, s.stock());
-                    const Count maxCrops = item.raw + (Count(s.planted) + seedMax) * s.yield();
-                    const Count outSup = item.stock + item.queued +
-                                         (maxCrops / std::max(1, item.input)) * std::max(1, item.output);
-                    gc.maxSup = std::max(gc.maxSup, outSup);
-                } else {
-                    if (item.stock + item.queued < item.per) {
-                        ok = false;
-                        break;
-                    }
-                    gc.maxSup = std::max(gc.maxSup, Count(item.stock) + item.queued);
-                }
-            }
-            if (!ok) continue;
-
-            Count maxPortions = std::numeric_limits<Count>::max();
-            for (const auto& [key, gc] : req)
-                maxPortions = std::min(maxPortions, gc.maxSup / gc.per);
-            if (target > 0) maxPortions = std::min(maxPortions, shortage);
-            if (maxPortions <= 0) continue;
-
-            viableGrades.push_back({g.quality, &g, maxPortions});
-            for (const auto& item : g.ingredients) {
-                const int key = itemKey(g.quality, item);
-                weight[key] += std::max(1, item.per);
-                totalMaxItems[key] += maxPortions * item.per;
-                if (item.seed > 0) {
-                    keySeed[key] = {item.seed, std::max(1, item.input), std::max(1, item.output)};
-                }
-            }
-        }
-    }
-    if (viableGrades.empty()) {
-        out.coveredSec = out.usedPlotSec / out.rotation;
-        return out;
-    }
-
-    for (const auto& [key, conv] : keySeed) {
-        const Count needItems = std::max<Count>(0, totalMaxItems[key] - baseDirect[key] - baseQueue[key]);
-        const Count jobs = (needItems + conv.output - 1) / conv.output;
-        maxSeedCrops[conv.seed] += jobs * conv.input;
-    }
-
+    const auto demand = CropDemands(data, goals);
     while (remainingPlotSec > 0) {
         int choice{};
         double lowestRatio = std::numeric_limits<double>::max();
-        for (const auto& vg : viableGrades) {
-            for (const auto& item : vg.grade->ingredients) {
-                if (item.seed <= 0 || !data.seeds.contains(item.seed)) continue;
-                const auto& seed = data.seeds.at(item.seed);
-                const int assigned = out.sow.contains(item.seed) ? out.sow.at(item.seed) : 0;
-                if (assigned == 0 && out.order.size() >= 11) continue;
-                if (assigned >= std::min<Count>(kHutStackCap, seed.stock())) continue;
-                const Count curCrops = (rawStock.contains(item.seed) ? rawStock.at(item.seed) : 0) +
-                                       (Count(seed.planted) + assigned) * seed.yield();
-                if (curCrops >= maxSeedCrops[item.seed]) continue;
-
-                const int key = itemKey(vg.quality, item);
-                const Count sup = baseDirect[key] + baseQueue[key] +
-                                  curCrops / std::max(1, item.input) * std::max(1, item.output);
-                const double w = static_cast<double>(std::max<Count>(1, weight[key]));
-                const double ratio = static_cast<double>(sup) / w;
-                if (ratio < lowestRatio) {
-                    lowestRatio = ratio;
-                    choice = item.seed;
-                }
+        for (const auto& [id, crop] : demand) {
+            const auto& seed = data.seeds.at(id);
+            const int assigned = out.sow.contains(id) ? out.sow.at(id) : 0;
+            if (!assigned && out.order.size() >= 11) continue;
+            if (assigned >= std::min<Count>(kHutStackCap, seed.stock())) continue;
+            const Count available = crop.raw + (Count(seed.planted) + assigned) * seed.yield();
+            if (!crop.continuous && available >= crop.crops) continue;
+            const double ratio = (crop.supply + available) / crop.perDish;
+            if (ratio < lowestRatio) {
+                lowestRatio = ratio;
+                choice = id;
             }
         }
         if (!choice) break;
