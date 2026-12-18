@@ -83,7 +83,7 @@ CabbirdStatusV1 BindHotkeys(Context& c, const CabbirdHostApiV1* host) {
     toggle("replant", "settings.replant", "Auto replant", &Settings::replant);
     toggle("ranch", "settings.ranch", "Auto collect ranch", &Settings::ranch);
     toggle("collect", "settings.collect", "Auto collect home rewards", &Settings::collect);
-    entries.push_back({"mute-rewards", "settings.mute", "No reward windows when claiming",
+    entries.push_back({"mute-rewards", "settings.mute", "No reward or EXP popups when claiming",
         [&c] { return c.muteSetting.load(); },
         [&c](bool value, bool transient) { SetMute(c, value, transient); }});
     entries.push_back({"farm-now", "action.farm", "Water, harvest and replant", {}, {},
@@ -132,7 +132,7 @@ void PrepareMute(Context& c, cabbird::plugins::native::Runtime& runtime, bool mu
             c.muteFailed.store(true);
             if (c.muteError == e.what()) return;
             c.muteError = e.what();
-            const auto message = "HomeAutomationV2: reward windows cannot be muted: " + c.muteError;
+            const auto message = "HomeAutomationV2: reward or home experience popups cannot be muted: " + c.muteError;
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(message));
         }
     } catch (...) {}
@@ -216,7 +216,7 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
-        if (!ui || ui->struct_size < sizeof(*ui) || !ui->checkbox || !ui->button_enabled || !ui->text) return;
+        if (!ui || ui->struct_size < FeatureHotkeys::kUiBytes || !ui->checkbox || !ui->button_enabled || !ui->text) return;
         const WindowFrame frame(c.windows, c.window);
         c.visible.store(static_cast<bool>(frame));
         if (!frame) { c.hotkeys.CancelCapture(); return; }
@@ -236,14 +236,17 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             toggle("settings.ranch", "Auto collect ranch", &Settings::ranch);
             toggle("settings.collect", "Auto collect home rewards", &Settings::collect);
             std::int32_t mute = c.muteSetting.load();
-            if (ui->checkbox(ui->user, StringView(c.text.Text("settings.mute", "No reward windows when claiming")), &mute))
+            if (ui->checkbox(ui->user, StringView(c.text.Text("settings.mute", "No reward or EXP popups when claiming")), &mute))
                 SetMute(c, mute != 0, false);
             if (mute && c.muteFailed.load()) {
-                ui->text(ui->user, StringView(c.text.Text("mute.failed", "Reward windows cannot be muted; check the log")));
+                ui->text(ui->user, StringView(c.text.Text("mute.failed", "Reward or EXP popups cannot be muted; check the log")));
             } else if (mute) {
                 const auto blocked = std::to_string(cabbird::plugins::home::MuteWindow::Blocked());
                 const std::string_view argument[]{blocked};
                 ui->text(ui->user, StringView(c.text.Format("mute.count", "Reward windows muted: {0}", argument)));
+                const auto experience = std::to_string(cabbird::plugins::home::MuteWindow::ExperienceBlocked());
+                const std::string_view experienceArgument[]{experience};
+                ui->text(ui->user, StringView(c.text.Format("mute.exp_count", "Home EXP popups muted: {0}", experienceArgument)));
             }
             if (ui->button_enabled(ui->user, StringView(c.text.Text("action.farm", "Water, harvest and replant")), 0, 0, reading.valid))
                 c.farmRequested.store(true);
@@ -390,6 +393,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.home-automation-v2"), StringView("Home Automation V2"),
-        StringView("Cabbird / Sakuya"), StringView("2.3.0"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("Cabbird / Sakuya"), StringView("2.4.0"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

@@ -144,7 +144,10 @@ class Panel final {
         bool resumed{};  // Start: picked up from the last session
         production::HutOp hutOp;
     };
-    struct Home { bool seen{}, waiting{}; };  // a run's sites: worked with once; gone now, waiting for the home to load
+    struct Home {
+        bool seen{}, waiting{};
+        Clock::time_point next{};
+    };
     struct Shared {
         std::shared_ptr<const production::Snapshot> preview;
         std::string previewError;
@@ -529,7 +532,8 @@ private:
         }
         if ((crafting_ ? goodsRun_ : settings).goodsMode == 2 && !local_.goods.empty()) {
             const auto chainBuildings =
-                ReadGoodsChain(r, layout_, local_.goods, goodsSites_, goodsChain_, craftSites_, &buildingMeta_, &unsupportedRecipes_);
+                ReadGoodsChain(r, layout_, local_.goods, goodsSites_, goodsChain_, craftSites_, &buildingMeta_,
+                               &unsupportedRecipes_, SoftwoodCharcoalOption(r));
             std::set<std::uint32_t> benchGuids;
             for (const auto& b : benches) benchGuids.insert(b.guid);
             std::vector<Building> extraBuildings;
@@ -603,8 +607,15 @@ private:
         }
     }
 
+    Clock::time_point NextCheck(home_schedule::Wake wake, bool watchStock = false) const {
+        double delay = home_schedule::PauseSeconds(wake, settingsSeen_.interval);
+        // Continuous runs also depend on incoming stock, board changes and 60-second order retries.
+        if (watchStock) delay = std::min(delay, home_schedule::kIdleRecheckSeconds);
+        return Clock::now() + std::chrono::milliseconds(static_cast<long long>(delay * 1000 + 0.5));
+    }
+
     void TickHatch(Runtime& r) {
-        const auto [sent, collected, skipped, missingCard, cardError] =
+        const auto [sent, collected, skipped, missingCard, cardError, wake] =
             hatchery_.Tick(r, hatchRun_.eggKinds, settingsSeen_.hatchCollect != 0, settingsSeen_.confirmWait);
         if (!cardError.empty() && !hatchCardWarned_) {
             hatchCardWarned_ = true;
@@ -623,7 +634,7 @@ private:
                     CABBIRD_CORE_LOG_LEVEL_V1_INFO);
             }
             local_.cardSkipped = skipped;
-            hatchHome_ = {true, false};
+            hatchHome_ = {true, false, NextCheck(wake)};
         } else if (!WaitForHome(hatchHome_)) {
             hatching_ = false;
             Note(T("workshop.log.no_stake", "Hatching stopped: no hatch stake in the home"));
@@ -697,6 +708,7 @@ private:
         }
         Account(result, local_.cookLeft, local_.cooked, cooking_, cookHome_, false, local_.pots, settingsSeen_.cookCollect != 0,
             [&](int key) { return RecipeName(key); }, kCookMessages);
+        cookHome_.next = NextCheck(result.wake);
     }
 
     void TickGoods(Runtime& r) {
@@ -723,6 +735,20 @@ private:
         if (smart && local_.marketError.empty()) {
             const int planBatch = autoBatch ? kMaxGoodsPlanUnits : goodsRun_.goodsBatch;
             const auto selectedGoods = FilterGoods(local_.goods, goodsRun_.goodsSelected);
+            if (!loggedGoodsTiers_ && !selectedGoods.empty()) {
+                std::string tiers;
+                for (const auto& g : selectedGoods) {
+                    if (g.locked) continue;
+                    tiers += " " + std::to_string(g.id) + "=" + std::to_string(g.rarity);
+                    if (g.demand > 0)
+                        tiers += "[demand=" + std::to_string(g.demand) + " missing=" + std::to_string(g.Shortfall()) +
+                                 " craftable=" + std::to_string(g.craftable) + "]";
+                }
+                for (const auto& rec : goodsChain_.recipes)
+                    if (rec.selectId) tiers += " select:" + std::to_string(rec.id) + "=" + std::to_string(rec.selectId);
+                Log("Goods rarity:" + tiers, CABBIRD_CORE_LOG_LEVEL_V1_INFO);
+                loggedGoodsTiers_ = true;
+            }
             const auto freeBenchCap = ComputeFreeBenchCapacity(r, buildings, selectedGoods, craftSites_, buildingMeta_);
             orders = PlanGoods(selectedGoods, goodsChain_, planBatch, &freeBenchCap);
         }
@@ -756,7 +782,7 @@ private:
                 return it != allowedSites.end() && it->second.contains(building);
             },
             false, settingsSeen_.goodsCollect != 0, settingsSeen_.confirmWait, smart, autoBatch,
-            smart ? &buildingMeta_ : nullptr);
+            smart ? &buildingMeta_ : nullptr, elementFurnace_.PendingBuilding());
         if (result.confirmedKey > 0) {
             for (const auto& g : local_.goods) {
                 if (g.id != result.confirmedKey) continue;
@@ -768,6 +794,22 @@ private:
         }
         Account(result, local_.goodsLeft, local_.crafted, crafting_, goodsHome_, goodsRun_.goodsMode != 0, local_.benches,
             settingsSeen_.goodsCollect != 0, [&](int key) { return GoodName(key); }, kGoodsMessages, smart);
+        if (local_.marketError.empty() || !smart) goodsHome_.next = NextCheck(result.wake, goodsRun_.goodsMode != 0);
+    }
+
+    // Burn softwood only. The alternative consumes the hardwood needed for music boxes.
+    static int SoftwoodCharcoalOption(Runtime& r) {
+        try {
+            constexpr int option = 117;
+            auto* row = Row(r, "TDProductsMaterialGroup", option);
+            if (!row) return 0;
+            const int group = Int(r, row, "get_materialGroupId");
+            const auto groups = element_furnace::ReadMaterialSelectGroups(r, Row(r, "TDProducts", 301002));
+            if (group <= 0 || groups.size() != 1 || groups.front() != group) return 0;
+            const auto inputs = element_furnace::ReadTypedTriples(r, row, "get_material");
+            if (inputs.size() == 1 && inputs.front() == std::array<int, 3>{3, 300000, 1}) return option;
+        } catch (...) {}
+        return 0;
     }
 
     std::string ParticleName(int currency) const {
@@ -786,7 +828,8 @@ private:
         std::string diag;
         const auto res = elementFurnace_.Tick(
             r, layout_.elementFurnaceGroup, settingsSeen_.elementCollect != 0,
-            settingsSeen_.elementToRare != 0, settingsSeen_.confirmWait, &diag);
+            settingsSeen_.elementToRare != 0, settingsSeen_.confirmWait, &diag,
+            goods_.PendingBuilding());
         LogElementDiag(diag);
         local_.collected += static_cast<std::uint64_t>(std::max(0, res.collected));
         if (res.outcome == element_furnace::TickResult::Outcome::NoSite) {
@@ -795,7 +838,7 @@ private:
             Note(T("workshop.log.element_no_site", "Element balance stopped: no elemental stone furnace in the home"));
             return;
         }
-        elementHome_ = {true, false};
+        elementHome_ = {true, false, NextCheck(res.wake, true)};
         if (res.confirmedUnits > 0) {
             local_.elementBalanced += static_cast<std::uint64_t>(res.confirmedUnits);
             Note(F("workshop.log.element_balanced", "Elemental conversion {0} -> {1} x{2}",
@@ -883,10 +926,10 @@ private:
 
     void CheckHutTip(Runtime& r, Clock::time_point now) {
         if (now < nextTipCheck_ || !(hutManaging_ || offlineRunning_ || hutController_.Pending() ||
-                                     (smartRunning_ && settingsSeen_.smartHut) ||
+                                     smartRunning_ || hatching_ ||
                                      crafting_ || cooking_ || elementRunning_ ||
                                      goods_.HasPending() || cook_.HasPending() || smartCookProducer_.HasPending() ||
-                                     elementFurnace_.HasPending()))
+                                     smartMillState_.HasPending() || elementFurnace_.HasPending()))
             return;
         nextTipCheck_ = now + 1s;
         try {
@@ -897,6 +940,15 @@ private:
                 hutController_.Reject();
                 Note(F("hut.log.missing_seed", "Dismissed missing seed notice, refreshing hut in 10s ({0})",
                        {op.name.empty() ? "-" : op.name}));
+                return;
+            }
+            if (tip == production::DismissedTip::ProductionQueueFull) {
+                goods_.ClearPending();
+                cook_.ClearPending();
+                smartCookProducer_.ClearPending();
+                smartMillState_.ClearPending();
+                elementFurnace_.ClearPending();
+                Note(T("workshop.log.queue_full_dismissed", "Dismissed production queue full notice"));
                 return;
             }
             if (const int rejectedGoods = goods_.RejectPending(); rejectedGoods > 0) {
@@ -1053,7 +1105,8 @@ private:
 
         // Send one production order per snapshot, then refresh after confirmation.
         if (cooking_ && cook_.HasPending()) return;
-        if (!smartMillState_.HasPending() && (smartCookProducer_.HasPending() || (settingsSeen_.smartCook && !cooking_))) {
+        if (!smartMillState_.HasPending() && (smartCookProducer_.HasPending() ||
+            (settingsSeen_.smartCook && !cooking_ && Clock::now() >= smartCookNext_))) {
             std::vector<std::pair<Order, int>> orders;
             std::vector<const production::CookBatch*> batches;
             for (std::size_t i = 0; i < plan.recipes.size(); ++i) {
@@ -1081,6 +1134,8 @@ private:
                     return it != data.cookSites.end() && it->second.contains(building);
                 },
                 true, true, settingsSeen_.confirmWait, true);
+            // A full queue cannot accept new materials. Idle machines still watch the changing plan.
+            smartCookNext_ = res.outcome == Outcome::Full ? NextCheck(res.wake) : Clock::time_point{};
             const int key = res.sentKey ? res.sentKey : (res.confirmedKey ? res.confirmedKey : res.refusedKey);
             if (key > 0) {
                 const int rid = key / 10;
@@ -1105,7 +1160,7 @@ private:
             if (smartCookProducer_.HasPending() || res.outcome == Outcome::Wait) return;
         }
 
-        if (settingsSeen_.smartMill || smartMillState_.HasPending()) {
+        if ((settingsSeen_.smartMill && Clock::now() >= smartMillNext_) || smartMillState_.HasPending()) {
             std::vector<mill::Job> jobs;
             std::map<int, std::size_t> jobIndex;
             for (const auto& d : plan.demands) {
@@ -1120,6 +1175,7 @@ private:
                 }
             }
             const auto res = smartMillState_.Tick(r, productionLayout_.mill, jobs, 0, true, settingsSeen_.confirmWait, true);
+            smartMillNext_ = res.outcome == mill::Outcome::Full ? NextCheck(res.wake) : Clock::time_point{};
             if (res.sentCrop > 0) {
                 Note(F("smart.log.mill_sent", "Smart mill sent {0} × {1}, stock {2}",
                        {mill::ItemName(r, res.sentCrop), std::to_string(res.sentUnits),
@@ -1147,6 +1203,7 @@ private:
             hutController_.Reset();
             smartMillState_ = {};
             smartCookProducer_.Reset();
+            smartCookNext_ = smartMillNext_ = {};
             smartRunning_ = true;
             nextTick_ = {};
             Note(command.resumed ? T("smart.log.resumed", "Smart production picked up from the last session")
@@ -1287,6 +1344,7 @@ private:
             cooking_ = false;
             break;
         case Kind::StartGoods:
+            loggedGoodsTiers_ = false;
             goodsRun_ = settingsSeen_ = command.settings;
             goods_.Reset();
             nextTick_ = {};
@@ -1334,6 +1392,8 @@ private:
             break;
         case Kind::Options:
             settingsSeen_ = command.settings;
+            hatchHome_.next = cookHome_.next = goodsHome_.next = elementHome_.next = {};
+            smartCookNext_ = smartMillNext_ = {};
             // A shorter interval applies from now instead of after the tick already planned.
             if (Running())
                 nextTick_ = std::min(nextTick_, Clock::now() +
@@ -1369,11 +1429,15 @@ private:
                     p.CheckHutTip(runtime, now);
                     // Collect toggles, interval and confirm wait follow the latest settings; targets stay as started.
                     p.nextTick_ = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<float>(p.settingsSeen_.interval));
-                    if (p.hatching_ || p.cooking_ || p.crafting_ || p.elementRunning_) p.Refresh(runtime, p.local_.detail, p.settingsSeen_);
-                    if (p.hatching_) p.TickHatch(runtime);
-                    if (p.cooking_) p.TickCook(runtime);
-                    if (p.crafting_) p.TickGoods(runtime);
-                    if (p.elementRunning_) p.TickElement(runtime);
+                    const bool hatch = p.hatching_ && now >= p.hatchHome_.next;
+                    const bool cook = p.cooking_ && now >= p.cookHome_.next;
+                    const bool goods = p.crafting_ && now >= p.goodsHome_.next;
+                    const bool element = p.elementRunning_ && now >= p.elementHome_.next;
+                    if (hatch || cook || goods || element) p.Refresh(runtime, p.local_.detail, p.settingsSeen_);
+                    if (hatch) p.TickHatch(runtime);
+                    if (cook) p.TickCook(runtime);
+                    if (goods) p.TickGoods(runtime);
+                    if (element) p.TickElement(runtime);
                     if (p.smartRunning_) p.TickSmart(runtime);
                     else if (p.offlineRunning_) p.TickOffline(runtime);
                     else if (p.hutManaging_ || p.hutController_.Pending()) p.TickHut(runtime);
@@ -1387,6 +1451,16 @@ private:
                             }
                         }
                     }
+                    // Keep popup handling responsive while expensive queue scans sleep.
+                    if (!p.smartRunning_ && !p.offlineRunning_ && !p.hutManaging_ && !p.hutController_.Pending())
+                        p.nextTick_ = p.nextLevelUpCheck_;
+                    const auto schedule = [&](bool running, const Home& home) {
+                        if (running) p.nextTick_ = std::min(p.nextTick_, home.next > now ? home.next : p.NextCheck({}));
+                    };
+                    schedule(p.hatching_, p.hatchHome_);
+                    schedule(p.cooking_, p.cookHome_);
+                    schedule(p.crafting_, p.goodsHome_);
+                    schedule(p.elementRunning_, p.elementHome_);
                     if (p.seedShop_.Pending() || p.buyingSeeds_)
                         p.nextTick_ = std::min(p.nextTick_, now + 200ms);
                     // Every running task waits for the home: look again in a while, not every interval.
@@ -1838,7 +1912,7 @@ private:
     void DrawOptions() {
         auto& s = settings_;
         ui_->set_next_item_width(ui_->user, 160);
-        ui_->slider_float(ui_->user, StringView(T("workshop.option.interval", "Check interval (s)")), &s.interval, kInterval.low, kInterval.high);
+        ui_->slider_float(ui_->user, StringView(T("workshop.option.interval", "Fallback check interval (s)")), &s.interval, kInterval.low, kInterval.high);
         s.interval = std::clamp(s.interval, kInterval.low, kInterval.high);
         ui_->set_next_item_width(ui_->user, 160);
         ui_->slider_float(ui_->user, StringView(T("workshop.option.confirm", "Request confirm wait (s)")), &s.confirmWait,
@@ -2610,6 +2684,7 @@ private:
     std::vector<Command> resumed_;          // Load fills, Game sends once: the last session's runs
     std::optional<std::pair<std::set<int>, std::map<int, int>>> risingResume_;  // Load fills, StartGoods takes
     Home hatchHome_, cookHome_, goodsHome_, elementHome_;
+    Clock::time_point smartCookNext_{}, smartMillNext_{};
     bool hatchCardWarned_{};  // the unreadable catch cards were logged for this hatching run
     Layout layout_;  // from the package Profile, immutable after Bind
     production::Layout productionLayout_;
@@ -2648,6 +2723,7 @@ private:
     std::map<int, std::set<int>> cookSites_, goodsSites_, craftSites_;
     std::map<int, BuildingMeta> buildingMeta_;
     GoodsChain goodsChain_;
+    bool loggedGoodsTiers_{};
     std::set<int> rising_, unsupportedRecipes_;
     std::string lastElementDiag_, lastLevelUpDiag_;
     std::vector<Command> work_;

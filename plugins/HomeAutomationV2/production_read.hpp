@@ -162,7 +162,12 @@ inline bool IsSelectMaterialMismatchTip(std::string_view text) {
     return text == "\u5bb6\u56ed\u81ea\u9009\u751f\u4ea7\u6750\u6599\u4e0e\u914d\u7f6e\u6570\u91cf\u4e0d\u5339\u914d";
 }
 
-enum class DismissedTip { None, MissingSeed, SelectMaterialMismatch };
+inline bool IsProductionQueueFullTip(std::string_view text) {
+    // Literal CN game message used for matching, not plugin UI text.
+    return text == "\u751f\u4ea7\u961f\u5217\u5df2\u6ee1";
+}
+
+enum class DismissedTip { None, MissingSeed, SelectMaterialMismatch, ProductionQueueFull };
 
 inline std::string ReadUiPageName(Runtime& r, Object* page) {
     if (!page) return {};
@@ -290,7 +295,8 @@ inline DismissedTip CloseNetCommonTip(Runtime& r) {
             if (!label || !r.Value<bool>(mill::Call(r, label, "get_isActiveAndEnabled", "System.Boolean"))) continue;
             const auto text = mill::Text(r, mill::Call(r, label, "get_text", "System.String"));
             const DismissedTip match = IsMissingSeedTip(text) ? DismissedTip::MissingSeed
-                : (IsSelectMaterialMismatchTip(text) ? DismissedTip::SelectMaterialMismatch : DismissedTip::None);
+                : (IsSelectMaterialMismatchTip(text) ? DismissedTip::SelectMaterialMismatch
+                : (IsProductionQueueFullTip(text) ? DismissedTip::ProductionQueueFull : DismissedTip::None));
             if (match == DismissedTip::None) continue;
             bool immediate = false;
             r.Invoke(r.Method(ui, "Close", "System.Void",

@@ -79,6 +79,7 @@ struct TickResult {
     int confirmedDst{};
     int refusedSrc{};
     int refusedDst{};
+    home_schedule::Wake wake;
 };
 
 // Pure planner shared between live runtime and unit tests.
@@ -863,6 +864,8 @@ inline std::vector<ParticleStatus> ReadStatuses(Runtime& r, const std::vector<mi
 class Controller {
 public:
     bool HasPending() const noexcept { return pending_.has_value(); }
+    std::uint32_t PendingBuilding() const noexcept { return pending_ ? pending_->guid : 0; }
+    void ClearPending() noexcept { pending_.reset(); }
     void Reset() { pending_.reset(); refused_.clear(); cooldown_.clear(); collecting_.clear(); }
 
     std::pair<int, int> RejectPending() {
@@ -875,7 +878,7 @@ public:
     }
 
     TickResult Tick(Runtime& r, std::int32_t groupId, bool collect, bool allowCommonToRare, double confirmWait,
-                    std::string* diag = nullptr) {
+                    std::string* diag = nullptr, std::uint32_t reservedBuilding = 0) {
         TickResult result;
         const auto furnaces = Furnaces(r, groupId);
         if (furnaces.empty()) {
@@ -935,9 +938,10 @@ public:
         int bestLeft = INT32_MAX, bestQueued = INT32_MAX;
         int bestQ = 0, bestMax = 0;
         for (std::size_t i = 0; i < furnaces.size(); ++i) {
-            const int q = static_cast<int>(mill::QueueItems(r, furnaces[i].data).size());
+            const int reserved = (reservedBuilding != 0 && furnaces[i].guid == reservedBuilding) ? 1 : 0;
+            const int q = static_cast<int>(mill::QueueItems(r, furnaces[i].data).size()) + reserved;
             const int mx = workshop::MaxQueue(r, module, furnaces[i].id);
-            if (q >= mx) continue;
+            if (q >= mx || !mill::QueueAvailable(r, module, furnaces[i].guid)) continue;
             const int left = mill::Progress(r, furnaces[i].data, now).left;
             if (bestIdx == furnaces.size() || std::tie(left, q) < std::tie(bestLeft, bestQueued)) {
                 bestIdx = i;
@@ -949,6 +953,7 @@ public:
         }
         if (bestIdx == furnaces.size()) {
             result.outcome = TickResult::Outcome::Full;
+            result.wake = mill::NextWake(r, furnaces, now, collect, false, confirmWait, collecting_);
             if (diag) *diag = "furnaces full (" + std::to_string(furnaces.size()) + ")";
             return result;
         }
@@ -968,6 +973,7 @@ public:
         const auto step = PlanBalance(recipes, statuses, allowCommonToRare);
         if (!step) {
             result.outcome = TickResult::Outcome::Idle;
+            result.wake = mill::NextWake(r, furnaces, now, collect, false, confirmWait, collecting_);
             if (diag) {
                 if (recipes.empty()) {
                     *diag = recipesDiag;

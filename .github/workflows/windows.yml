@@ -162,8 +162,8 @@ jobs:
               InternalName        = $pluginId
               Version             = $version
               Author              = [string]$manifest.author
-              Punchline           = '多料理智能闭环生产、真实生长时长排期、离线备种与家园商店自动买种'
-              Description         = '支持多料理同星级闭环生产、TDHomeSeeds 真实生长时长与实时加速比排期（JIT/LPT）、优先种植槽位持续叠放、离线备种及家园币商店自动买种'
+              Punchline           = '看板订单优先补缺、按稀有度生产商品、混星烹饪与智能种植'
+              Description         = '支持按库存与售价搭配混星食材、订单缺口排产、多层半成品加工、牧场分批收取、元素石炉平衡、离线备种和自动买种'
               Games               = @($manifest.games)
               ApiMajor            = [int]$manifest.api.major
               Tags                = @('home', 'automation', 'farming', 'cooking')
@@ -247,18 +247,12 @@ jobs:
           $repo = $env:GITHUB_REPOSITORY
           $repoMasterUrl = "$($env:GITHUB_SERVER_URL)/$repo/releases/latest/download/pluginmaster.json"
 
-          $prevTag = $null
-          $tags = @(git tag --list 'v*' --sort=-version:refname | Where-Object { $_ -cne $tag })
-          if ($tags.Count -gt 0) {
-            $prevTag = $tags[0]
-          }
-          $commits = if ($prevTag) {
-            @(git log "$prevTag..HEAD" --pretty=format:'- %s (%h)' --no-merges)
+          $log = Get-Content -Raw -Encoding UTF8 CHANGELOG.md
+          $section = ($log -split '(?m)^## ') | Where-Object { $_.StartsWith("[$version] ") } | Select-Object -First 1
+          $changes = if ($section) {
+            ($section -split '\n', 2)[1].Trim()
           } else {
-            @(git log -n 20 --pretty=format:'- %s (%h)' --no-merges)
-          }
-          if ($commits.Count -eq 0) {
-            $commits = @('- Initial release')
+            "[查看更新记录]($env:GITHUB_SERVER_URL/$repo/blob/$tag/CHANGELOG.md)"
           }
 
           $notes = @(
@@ -300,13 +294,13 @@ jobs:
             '   - 填写 **被果树占用的田数**（1 棵 2×2 果树占 4 块田）。',
             '   - 在 **料理目标** 勾选料理并设置目标（`0` 为持续生产，`> 0` 为达标停产）。',
             '   - 按需设置 **优先种植** 种子（第 1 槽位持续叠放）及 **商店买种** 保留家园币。',
-            '3. **在线挂机**：开启 `小屋排期` / `按需石磨` / `同星烹饪` / `商店买种` 后点击 **开启智能生产**。',
+            '3. **在线挂机**：开启 `小屋排期` / `按需石磨` / `收益优先烹饪` / `自动买种` 后点击 **开启智能生产**。',
             '4. **离线挂机前**：在 **离线备种** 子页设置离线小时数并点击 **一键备种**。',
             '5. **日志位置**：插件 **日志** 页可看实时记录，完整日志写入 `Cabbird\logs\cabbird-runtime.log` 与 `cabbird-runtime.jsonl`。',
             '',
             '## 更新记录',
             ''
-          ) + $commits
+          ) + $changes
 
           ($notes -join "`n") + "`n" | Set-Content -LiteralPath 'RELEASE_NOTES.md' -Encoding utf8NoBOM
           Get-Content -LiteralPath 'RELEASE_NOTES.md'

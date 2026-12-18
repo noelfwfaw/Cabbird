@@ -89,6 +89,7 @@ struct CraftRecipe {
     int id{}, out{}, yield{1};
     std::string name;
     std::vector<std::pair<int, int>> materials;  // (item, per)
+    int selectId{};
 };
 struct GoodsChain {
     std::vector<CraftRecipe> recipes;      // unlocked, placed intermediate recipes reachable from goods
@@ -112,6 +113,7 @@ struct ActiveOutput {
 struct Order {
     int key{}, recipe{}, product{};
     std::vector<int> items, per;
+    int selectId{};
 };
 inline constexpr int kMaxGoodsPlanUnits = 100000;
 inline constexpr int kMaxBomDepth = 8;
@@ -443,9 +445,9 @@ inline std::vector<std::pair<Order, int>> PlanGoods(const std::vector<Good>& goo
         choices.push_back({&g, required, value});
     }
     std::sort(choices.begin(), choices.end(), [](const Choice& a, const Choice& b) {
+        if (a.good->rarity != b.good->rarity) return a.good->rarity > b.good->rarity;
         if ((a.required > 0) != (b.required > 0)) return a.required > 0;
         if ((a.good->price > 0) != (b.good->price > 0)) return a.good->price > 0;
-        if (a.good->rarity != b.good->rarity) return a.good->rarity > b.good->rarity;
         if (std::abs(a.value - b.value) > 1e-9) return a.value > b.value;
         return a.good->id < b.good->id;
     });
@@ -510,7 +512,7 @@ inline std::vector<std::pair<Order, int>> PlanGoods(const std::vector<Good>& goo
                 return a.rec->id < b.rec->id;
             });
             for (const auto& step : steps) {
-                Order intOrder{step.rec->id, step.rec->id, step.rec->id, {}, {}};
+                Order intOrder{step.rec->id, step.rec->id, step.rec->id, {}, {}, step.rec->selectId};
                 for (const auto& [mi, mp] : step.rec->materials) {
                     intOrder.items.push_back(mi);
                     intOrder.per.push_back(mp);
@@ -523,80 +525,79 @@ inline std::vector<std::pair<Order, int>> PlanGoods(const std::vector<Good>& goo
         graph.TryReserveGood(good, craftable, stock, queued, dummyCrafts, dummyDepth);
     };
 
-    std::vector<Choice> priorityChoices, nonRisingChoices;
-    for (const auto& c : choices) {
-        if (c.required > 0 || c.good->price > 0) priorityChoices.push_back(c);
-        else nonRisingChoices.push_back(c);
-    }
-
-    // Phase 1: Order-board & rising-price goods strictly reserve materials first.
-    for (const auto& [good, required, value] : priorityChoices) {
+    // Claim the whole recipe tree in descending rarity, even if another input is missing.
+    std::map<int, int> owner;
+    std::map<int, std::vector<const Good*>, std::greater<int>> tiers;
+    for (const auto& [good, required, value] : choices) {
         (void)value;
+        std::vector<int> inputs;
+        for (const auto& m : good->materials) inputs.push_back(m.item);
+        std::set<int> visited;
+        bool allowed = true;
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            const int item = inputs[i];
+            if (!visited.insert(item).second) continue;
+            if (owner.emplace(item, good->rarity).first->second > good->rarity) allowed = false;
+            const auto recipes = graph.byOut.find(item);
+            if (recipes == graph.byOut.end()) continue;
+            for (const auto* recipe : recipes->second)
+                for (const auto& input : recipe->materials) inputs.push_back(input.first);
+        }
+        // Only normal production obeys tier ownership. Reserve board deficits before processing any tier.
+        if (!required) {
+            if (allowed) tiers[good->rarity].push_back(good);
+            continue;
+        }
         const int craftable = graph.MaxCraftableSets(*good, stock, queued, required);
         emitFullChain(*good, craftable);
         if (required > craftable)
             graph.ReserveBlockedGood(*good, required - craftable, stock, queued);
     }
 
-    // Phase 2: Non-rising goods only use leftover materials not claimed by priority goods.
-    if (freeBenchCap == nullptr) {
-        for (const auto& [good, required, value] : nonRisingChoices) {
-            (void)required;
-            (void)value;
+    // Allocate the whole production chain before a lower tier can spend shared inputs.
+    for (const auto& [rarity, tier] : tiers) {
+        std::vector<std::pair<const Good*, int>> available;
+        std::vector<const Good*> full;
+        for (const auto* good : tier) {
+            if (good->price > 0 || !freeBenchCap) {
+                emitFullChain(*good, graph.MaxCraftableSets(*good, stock, queued, 0));
+                continue;
+            }
+            const auto it = freeBenchCap->find(good->id);
+            if (it != freeBenchCap->end() && it->second > 0)
+                available.emplace_back(good, it->second);
+            else
+                full.push_back(good);
+        }
+
+        // Within one tier, fill idle benches from the bag before preparing intermediates.
+        for (auto& [good, cap] : available) {
+            int ready = cap;
+            for (const auto& m : good->materials)
+                ready = std::min(ready, m.per > 0 ? stock[m.item] / m.per : 0);
+            emitFullChain(*good, ready);
+            cap -= ready;
+        }
+        for (const auto& [good, cap] : available)
+            if (cap > 0) emitFullChain(*good, graph.MaxCraftableSets(*good, stock, queued, cap));
+        for (const auto* good : full)
             emitFullChain(*good, graph.MaxCraftableSets(*good, stock, queued, 0));
+
+        // Scarce inputs may arrive one at a time. Prepare at most one incomplete set per intermediate.
+        if (rarity <= 0) continue;
+        std::set<int> prepared;
+        for (const auto* good : tier) {
+            for (const auto& m : good->materials) {
+                if (m.per <= 1 || !graph.byOut.contains(m.item) || !prepared.insert(m.item).second) continue;
+                const auto held = stock[m.item] + queued[m.item];
+                if (held >= m.per) continue;
+                Good part{good->id, good->out, 0, false, {}, {{m.item, 1, {}, 0}}};
+                const int units = graph.MaxCraftableSets(part, stock, queued, m.per);
+                if (units <= held) continue;
+                part.materials.front().per = units;
+                emitFullChain(part, 1);
+            }
         }
-        return result;
-    }
-
-    std::map<int, int> remCap;
-    for (const auto& [good, required, value] : nonRisingChoices) {
-        (void)required;
-        (void)value;
-        const auto it = freeBenchCap->find(good->id);
-        remCap[good->id] = it != freeBenchCap->end() ? std::max(0, it->second) : 0;
-    }
-
-    // Pass 2a: Direct bag-ready non-rising goods fill free bench slots first without hoarding.
-    for (const auto& [good, required, value] : nonRisingChoices) {
-        (void)required;
-        (void)value;
-        int& cap = remCap[good->id];
-        if (cap <= 0) continue;
-        int readyNow = cap;
-        for (const auto& m : good->materials)
-            readyNow = std::min(readyNow, m.per > 0 ? (stock.contains(m.item) ? stock.at(m.item) : 0) / m.per : 0);
-        if (readyNow <= 0) continue;
-        Order goodOrder{good->id, good->id, good->id, {}, {}};
-        for (const auto& m : good->materials) {
-            stock[m.item] -= readyNow * m.per;
-            goodOrder.items.push_back(m.item);
-            goodOrder.per.push_back(m.per);
-        }
-        emitOrder(std::move(goodOrder), readyNow);
-        cap -= readyNow;
-    }
-
-    // Pass 2b: Multi-level BOM prep for non-rising goods with remaining free bench capacity (bounded to cap).
-    for (const auto& [good, required, value] : nonRisingChoices) {
-        (void)required;
-        (void)value;
-        int& cap = remCap[good->id];
-        if (cap <= 0) continue;
-        const int craftable = graph.MaxCraftableSets(*good, stock, queued, cap);
-        if (craftable > 0) {
-            emitFullChain(*good, craftable);
-            cap -= craftable;
-        }
-    }
-
-    // Pass 2c: Surplus intermediate prep for non-rising goods whose benches are currently full.
-    for (const auto& [good, required, value] : nonRisingChoices) {
-        (void)required;
-        (void)value;
-        const auto it = freeBenchCap->find(good->id);
-        if (it != freeBenchCap->end() && it->second > 0) continue;
-        const int craftable = graph.MaxCraftableSets(*good, stock, queued, 0);
-        emitFullChain(*good, craftable);
     }
     return result;
 }
@@ -704,6 +705,7 @@ struct OrderResult {
     int confirmedKey{}, confirmedUnits{}, refusedKey{}, collected{}, sentKey{}, sentUnits{};
     std::string confirmedSite;
     std::size_t sentIndex{};
+    home_schedule::Wake wake;
 };
 
 inline std::vector<int> Numbers(const std::string& text, char separator) {
@@ -824,13 +826,14 @@ public:
         int skipped{};      // wanted eggs whose catch card the bag lacks
         int missingCard{};  // one such card, 0 for none
         std::string cardError;  // why catch cards could not be read; eggs then go out without the card check
+        home_schedule::Wake wake;
     };
     // kinds: egg kinds to hatch, in priority order.
     TickResult Tick(Runtime& r, const std::vector<int>& kinds, bool collect, double confirmWait) {
         auto* module = Products(r, Store(r));
         const auto now = ServerNow(r);
         const auto stakes = Find(r);
-        int collected{}, sent{};
+        int collected{};
         if (collect) {
             for (const auto& stake : stakes)
                 for (auto* entry : QueueItems(r, stake.data)) {
@@ -847,11 +850,14 @@ public:
                 }
         }
         // No stake: the home is not loaded yet, so the bag is not read for cards either.
-        if (kinds.empty() || stakes.empty()) return {sent, collected};
+        TickResult result{0, collected};
+        if (kinds.empty() || stakes.empty()) {
+            if (!collected) result.wake = home_schedule::Idle();
+            return result;
+        }
         // Hatching uses the egg's catch card. With none left the game refuses the egg with a message, and
         // every following egg would show it again, so eggs whose card is used up are skipped. The bag is
         // read again every check, so they go out once the player adds cards.
-        TickResult result{sent, collected};
         std::vector<Egg> eggs;
         Object* bag{};
         try {
@@ -860,7 +866,7 @@ public:
         } catch (...) {
             // Collect requests already went out: report them, and the next check reads the eggs again.
             if (!collected) throw;
-            return {sent, collected};
+            return result;
         }
         std::map<int, int> cards;
         // TDPetEgg has no card count, and the hatch page shows 1 card per egg, so one in the bag is enough.
@@ -901,7 +907,10 @@ public:
                 }
             if (chosen) break;
         }
-        if (!chosen) return result;
+        if (!chosen) {
+            result.wake = NextWake(r, stakes, now, collect, collected > 0, confirmWait);
+            return result;
+        }
         for (const auto& stake : stakes) {
             // Eggs already given to the stake hold a place even before its queue shows them.
             const auto queued = static_cast<int>(QueueItems(r, stake.data).size());
@@ -919,6 +928,7 @@ public:
             ++result.sent;
             break;
         }
+        if (!result.sent) result.wake = NextWake(r, stakes, now, collect, collected > 0, confirmWait);
         return result;
     }
     [[nodiscard]] bool Refused() const noexcept { return !refused_.empty(); }
@@ -937,6 +947,35 @@ private:
         Clock::time_point sent;
     };
     static double Seconds(Clock::time_point since) { return std::chrono::duration<double>(Clock::now() - since).count(); }
+    // A ready entry waits for its finish request's reply first. While that reply is outstanding the
+    // configured interval is the retry cadence. A running entry wakes the tick at its finish time,
+    // and a finish request already cooling down wakes it when the request may be repeated.
+    home_schedule::Wake NextWake(Runtime& r, const std::vector<Building>& stakes, double now, bool collect,
+                                 bool requestInFlight, double confirmWait) {
+        if (requestInFlight) return home_schedule::Immediate();
+        home_schedule::Timers timers;
+        const auto localNow = Clock::now();
+        for (const auto& stake : stakes) {
+            for (auto* entry : QueueItems(r, stake.data)) {
+                if (!entry) continue;
+                const auto finish = static_cast<double>(r.Read<std::uint32_t>(entry, "finishTime", "System.UInt32"));
+                if (finish > now) {
+                    timers.After(finish - now);
+                    continue;
+                }
+                if (finish <= 0) continue;
+                if (!collect) continue;
+                const auto guid = r.Read<std::uint32_t>(entry, "guid", "System.UInt32");
+                const auto key = (static_cast<std::uint64_t>(stake.guid) << 32) | guid;
+                const auto it = collecting_.find(key);
+                if (it == collecting_.end()) return home_schedule::Immediate();
+                const double remaining = confirmWait - std::chrono::duration<double>(localNow - it->second).count();
+                if (remaining > 0.0) timers.After(remaining);
+                else return home_schedule::Immediate();
+            }
+        }
+        return timers.Any() ? home_schedule::Timed(timers.Best()) : home_schedule::Idle();
+    }
     static std::vector<Building> Find(Runtime& r) {
         const auto hatch = r.Enum("Protocal.Cs.WorldMapBuildType", "WmbtHatch");
         std::vector<Building> result;
@@ -1013,6 +1052,8 @@ private:
 class Producer {
 public:
     bool HasPending() const noexcept { return pending_.has_value(); }
+    std::uint32_t PendingBuilding() const noexcept { return pending_ ? pending_->building : 0; }
+    void ClearPending() noexcept { pending_.reset(); }
     void Reset() { pending_.reset(); refused_.clear(); smartCooldown_.clear(); collecting_.clear(); }
     int RejectPending() {
         if (!pending_) return 0;
@@ -1042,7 +1083,8 @@ public:
     template<class Allowed>
     OrderResult Tick(Runtime& r, const std::vector<Building>& buildings, const std::vector<std::pair<Order, int>>& orders,
                      Allowed&& allowed, bool cook, bool collect, double confirmWait, bool smart = false,
-                     bool autoBatch = false, const std::map<int, BuildingMeta>* meta = nullptr) {
+                     bool autoBatch = false, const std::map<int, BuildingMeta>* meta = nullptr,
+                     std::uint32_t reservedBuilding = 0) {
         OrderResult result;
         if (buildings.empty()) { result.outcome = Outcome::NoSite; return result; }
         auto* module = Products(r, Store(r));
@@ -1091,13 +1133,22 @@ public:
         loads.reserve(buildings.size());
         bool room{};
         for (const auto& building : buildings) {
-            queued.push_back(static_cast<int>(QueueItems(r, building.data).size()));
-            maxQueue.push_back(MaxQueue(r, module, building.id));
+            const int reserved = (reservedBuilding != 0 && building.guid == reservedBuilding) ? 1 : 0;
+            const int mx = MaxQueue(r, module, building.id);
+            const int q = mill::QueueAvailable(r, module, building.guid)
+                ? static_cast<int>(QueueItems(r, building.data).size()) + reserved
+                : mx;
+            queued.push_back(q);
+            maxQueue.push_back(mx);
             loads.push_back(smart ? mill::Progress(r, building.data, now).left : 0);
-            room = room || queued.back() < maxQueue.back();
+            room = room || q < mx;
         }
         // Full: every queue is taken, orders wait. Idle: a queue is free but no order can go now.
-        if (!room) { result.outcome = Outcome::Full; return result; }
+        if (!room) {
+            result.outcome = Outcome::Full;
+            result.wake = mill::NextWake(r, buildings, now, collect, result.collected > 0, confirmWait, collecting_);
+            return result;
+        }
         const auto steadyNow = Clock::now();
         for (std::size_t index = 0; index < orders.size(); ++index) {
             const auto& [order, wanted] = orders[index];
@@ -1166,6 +1217,7 @@ public:
             return result;
         }
         result.outcome = Outcome::Idle;
+        result.wake = mill::NextWake(r, buildings, now, collect, result.collected > 0, confirmWait, collecting_);
         return result;
     }
 
@@ -1191,9 +1243,11 @@ private:
                 {"System.UInt32", "System.UInt32", "System.UInt32", "System.UInt32[]", "System.UInt32[]", "System.Action<System.Int32>"}),
                 module, {&guid, &recipe, &count, UIntArray(r, order.items), UIntArray(r, order.per), nullptr});
         } else {
+            std::vector<int> selected;
+            if (order.selectId > 0) selected.push_back(order.selectId);
             r.Invoke(r.Method(mill::ProductModule, "ReqNormalProductStart", "System.Void",
                 {"System.UInt32", "System.UInt32", "System.UInt32", "System.UInt32[]", "System.Action<System.Int32>"}),
-                module, {&guid, &recipe, &count, UIntArray(r, {}), nullptr});
+                module, {&guid, &recipe, &count, UIntArray(r, selected), nullptr});
         }
     }
     // A building is collected once its whole queue is done, never halfway. A request is not repeated for the
@@ -1470,7 +1524,8 @@ inline std::vector<Building> ReadGoodsChain(Runtime& r, const Layout& layout, co
                                             const std::map<int, std::set<int>>& goodsSites,
                                             GoodsChain& chain, std::map<int, std::set<int>>& craftSites,
                                             std::map<int, BuildingMeta>* buildingMeta = nullptr,
-                                            const std::set<int>* excludedRecipes = nullptr) {
+                                            const std::set<int>* excludedRecipes = nullptr,
+                                            int charcoalSelectId = 0) {
     chain = {};
     craftSites = goodsSites;
     if (buildingMeta) buildingMeta->clear();
@@ -1515,18 +1570,21 @@ inline std::vector<Building> ReadGoodsChain(Runtime& r, const Layout& layout, co
             if (commonRewardType > 0 && rewardType != commonRewardType) continue;
             if (!Row(r, "TDCommonItem", out)) continue;
             if (excludedRecipes && excludedRecipes->contains(id)) continue;
-            if (HasSelectMaterial(r, id)) continue;
+            const bool charcoal = id == 301002 && out == 350006;
+            if (charcoal ? charcoalSelectId <= 0 : HasSelectMaterial(r, id)) continue;
             std::map<int, int> inputs;
             bool matsOk = true;
             for (const auto& [item, count] : Entries(r, id, "get_material")) {
                 if (item <= 0 || count <= 0 || count > INT32_MAX - inputs[item]) { matsOk = false; break; }
                 inputs[item] += count;
             }
+            if (charcoal && inputs.empty()) inputs.emplace(300000, 1);
+            else if (charcoal) continue;
             if (!matsOk || inputs.empty()) continue;
             const auto* name = home_names::Shared().Find(home_names::Item, out);
             std::string label = name ? *name : Text(r, r.Read<Object*>(config, "ItemName", "System.String"));
             if (label.empty()) label = ItemName(r, out);
-            CraftRecipe rec{id, out, yield, std::move(label), {}};
+            CraftRecipe rec{id, out, yield, std::move(label), {}, charcoal ? charcoalSelectId : 0};
             for (const auto& [mi, mp] : inputs) rec.materials.emplace_back(mi, mp);
             allByOut[out].push_back(std::move(rec));
         }

@@ -4,6 +4,7 @@
 // BindHomeMetadata, Farm, Ranch, Collect and Snapshot, AGPL-3.0-only
 #include "cabbird/plugin_support/native_runtime.hpp"
 #include "reward_mute.hpp"
+#include "../HomeAutomation/action_pacing.hpp"
 
 #include <algorithm>
 #include <array>
@@ -49,6 +50,7 @@ struct State {
     std::uint64_t buildings{}, collect{}, inventory{};
     bool loudCollect{};  // the quiet collection failed on this client: the game's own "collect all" is used
 
+    home_pacing::WaveTimer ranchWave;
     void Clear() { *this = {}; }
 };
 
@@ -169,6 +171,8 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
     auto* store = Static(r, HomeStore, "GetStore", HomeStore);
     if (!store) return {};
     if (state.owner != owner) { state.Clear(); state.owner = owner; }
+    if (settings.ranch && !force && !state.ranchWave.Scheduled())
+        state.ranchWave.Defer(now, home_pacing::kAutoRanchInitialDelayMs);
     if (farm) settings.water = settings.harvest = settings.replant = true;
     if (force) settings.ranch = true;
     auto* buildsObject = Call(r, store, "GetBuildDatas", "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeBuildData>");
@@ -229,14 +233,18 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
     if (settings.ranch || inspect) {
         const auto ranches = r.Items(Call(r, store, "get_HomeRanchDataDic", "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeRanchData>"), 4096);
         unsigned ranchSent{};
-        const auto limit = force ? 16u : 3u;
+        const bool ranchWaveOpen = settings.ranch && (force || state.ranchWave.Due(now));
+        bool ranchOverflow{};
         for (auto* ranch : ranches) {
             if (!ranch) continue;
             auto id = r.Read<std::uint32_t>(ranch, "blockId", "System.UInt32");
-            if (settings.ranch && ranchSent < limit && Due(state.ranch, id, now) && Predicate(r, ranch, "CanReward")) {
-                state.ranch[id] = now + 6000;
-                claiming();
-                Call(r, store, "ReqRanchStoredRewards", "System.Void", {"System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback"}, {&id, nullptr}); ++ranchSent;
+            if (ranchWaveOpen && Due(state.ranch, id, now) && Predicate(r, ranch, "CanReward")) {
+                if (ranchSent >= home_pacing::kAutoRanchWave) ranchOverflow = true;
+                else {
+                    state.ranch[id] = now + 6000;
+                    claiming();
+                    Call(r, store, "ReqRanchStoredRewards", "System.Void", {"System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback"}, {&id, nullptr}); ++ranchSent;
+                }
             }
             for (bool egg : {false, true}) {
                 auto* dict = r.Ref(ranch, egg ? "eggs" : "drops", egg
@@ -246,16 +254,18 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
                 const auto drops = r.Items(dict, 4096);
                 (egg ? result.eggs : result.ranchDrops) += drops.size();
                 for (auto* drop : drops) {
-                    if (!settings.ranch || ranchSent >= limit || !drop) continue;
+                    if (!ranchWaveOpen || !drop) continue;
                     auto guid = r.Read<std::uint32_t>(drop, "guid", "System.UInt32");
                     const auto key = std::make_tuple(id, guid, egg);
                     if (!Due(state.drops, key, now)) continue;
+                    if (ranchSent >= home_pacing::kAutoRanchWave) { ranchOverflow = true; continue; }
                     state.drops[key] = now + 5000;
                     claiming();
                     Call(r, store, "Req_PickRanchDrop", "System.Void", {"System.UInt32", "System.UInt32", "System.Boolean", "System.Action"}, {&id, &guid, &egg, nullptr}); ++ranchSent;
                 }
             }
         }
+        if (ranchWaveOpen) state.ranchWave.Finish(now, home_pacing::kAutoRanchPeriodMs, ranchOverflow);
     }
     if (settings.collect || force) {
         if ((force || now >= state.buildings) && Predicate(r, store, "QueryCanReceiveAnyRewardInHomeCenter")) {

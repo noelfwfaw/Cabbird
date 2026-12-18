@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cabbird/plugin_support/spatial.hpp"
+#include <cstddef>
 #include <functional>
 #include <limits>
 #include <utility>
@@ -18,6 +19,9 @@ namespace cabbird::plugins {
 // when multiple Game callbacks observe the same Render input sequence.
 class FeatureHotkeys final {
 public:
+    // Hosts predating the optional combo control still provide the full tab and hotkey UI.
+    static constexpr auto kUiBytes = offsetof(CabbirdUiServiceV1, button_selected) + sizeof(CabbirdUiServiceV1::button_selected);
+
     enum class Mode : std::uint32_t { Press, Hold };
     struct Binding {
         std::uint32_t virtual_key{}, modifiers{};
@@ -245,7 +249,7 @@ public:
             FeatureHotkeys& owner; bool& drawn;
             ~Capture() { if (!drawn) owner.CancelCapture(); }
         } capture{*this, drawn};
-        if (!text_ || !ui || ui->struct_size < sizeof(*ui) || !ui->begin_tab_bar || !ui->end_tab_bar ||
+        if (!text_ || !ui || ui->struct_size < kUiBytes || !ui->begin_tab_bar || !ui->end_tab_bar ||
             !ui->begin_tab_item || !ui->end_tab_item) return;
         if (!ui->begin_tab_bar(ui->user, StringView("feature-hotkeys.tabs"), 0)) return;
         struct EndBar { const CabbirdUiServiceV1* ui; ~EndBar() { ui->end_tab_bar(ui->user); } } bar{ui};
@@ -276,7 +280,7 @@ public:
     }
 
     void Draw(const CabbirdUiServiceV1* ui, bool show_title = true) {
-        if (!text_ || !ui || ui->struct_size < sizeof(*ui) || !ui->text || !ui->button || !ui->checkbox || !ui->same_line ||
+        if (!text_ || !ui || ui->struct_size < kUiBytes || !ui->text || !ui->button || !ui->checkbox || !ui->same_line ||
             !ui->open_popup || !ui->begin_popup_modal || !ui->end_popup || !ui->close_current_popup) return;
         std::scoped_lock lock(mutex_);
         if (!bound_ || stopped_) return;

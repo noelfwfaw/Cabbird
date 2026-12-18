@@ -8,6 +8,7 @@
 // ReqCook(building, recipe, units, {crop}, {per unit}); finished output is ReqProductFinish.
 #include "cabbird/plugin_support/native_runtime.hpp"
 #include "names.hpp"
+#include "../HomeAutomation/task_schedule.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -55,7 +56,7 @@ enum class Outcome { Sent, Wait, Full, Idle, NoMill };
 struct TickResult {
     Outcome outcome{};
     int collected{}, confirmedCrop{}, confirmedUnits{}, refusedCrop{}, sentCrop{}, sentUnits{};
-    int sleepSeconds{};  // Full / Idle: until the earliest mill finishes its whole queue
+    home_schedule::Wake wake;
 };
 
 constexpr auto World = "Lens.Gameplay.Modules.Azur.AzurWorld";
@@ -127,6 +128,18 @@ struct Queue {
     int count{}, left{}, done{};
     double seconds{};  // until the whole queue is done; 0 when nothing is timed yet
 };
+
+inline bool QueueAvailable(Runtime& r, Object* module, std::uint32_t guid) {
+    if (!module || !guid) return true;
+    try {
+        if (const auto* m = r.TryMethod(r.Api().v1.il2cpp_object_get_class(module),
+                                        "CheckProduceQueueAvaliable", "System.Boolean", {"System.UInt32"})) {
+            auto g = guid;
+            return r.Value<bool>(r.Invoke(m, module, {&g}));
+        }
+    } catch (...) {}
+    return true;
+}
 
 inline std::vector<Object*> QueueItems(Runtime& r, Object* build) {
     return r.Items(r.Read<Object*>(build, "products",
@@ -204,9 +217,34 @@ inline Queue Progress(Runtime& r, Object* build, double now) {
     return q;
 }
 
+// While the finish request is out, the configured interval acknowledges it. Running queues
+// contribute their total finish estimate; a cooling-down request contributes its retry time.
+inline home_schedule::Wake NextWake(Runtime& r, const std::vector<Building>& buildings, double now, bool collect,
+                             bool requestInFlight, double confirmWait,
+                             const std::map<std::uint32_t, Clock::time_point>& collecting) {
+    if (requestInFlight) return home_schedule::Immediate();
+    home_schedule::Timers timers;
+    const auto localNow = Clock::now();
+    for (const auto& building : buildings) {
+        const auto queue = Progress(r, building.data, now);
+        if (queue.left > 0) {
+            if (queue.seconds > 0.0) timers.After(queue.seconds);
+            else return home_schedule::Immediate();
+            continue;
+        }
+        if (!collect || queue.done <= 0) continue;
+        const auto it = collecting.find(building.guid);
+        if (it == collecting.end()) return home_schedule::Immediate();
+        const double remaining = confirmWait - std::chrono::duration<double>(localNow - it->second).count();
+        if (remaining > 0.0) timers.After(remaining);
+        else return home_schedule::Immediate();
+    }
+    return timers.Any() ? home_schedule::Timed(timers.Best()) : home_schedule::Idle();
+}
+
 class State {
 public:
-    void Reset() { failed_.clear(); smartCooldown_.clear(); pending_.reset(); byCrop_.clear(); }
+    void Reset() { failed_.clear(); smartCooldown_.clear(); pending_.reset(); byCrop_.clear(); collecting_.clear(); }
     // Crops whose order the mill refused in this run.
     [[nodiscard]] bool Refused() const noexcept { return !failed_.empty(); }
 
@@ -298,6 +336,7 @@ public:
     }
 
     bool HasPending() const noexcept { return pending_.has_value(); }
+    void ClearPending() noexcept { pending_.reset(); }
 
     // jobs are handled in order. confirmWait: seconds an order may take before it counts as refused.
     TickResult Tick(Runtime& r, const Layout& layout, const std::vector<Job>& jobs, int reserve, bool collect,
@@ -309,7 +348,7 @@ public:
         auto* module = Products(r, Store(r));
         auto* bag = Bag(r);
         const auto now = ServerNow(r);
-        if (collect && !(smart && pending_)) result.collected = Collect(r, module, mills, now);
+        if (collect && !(smart && pending_)) result.collected = Collect(r, module, mills, now, confirmWait);
         if (pending_) {
             const bool accepted = mill::OrderAccepted(
                 r, mills, pending_->guid, smart ? pending_->product : 0,
@@ -334,10 +373,11 @@ public:
         }
         const Building* target{};
         for (const auto& mill : mills)
-            if (static_cast<int>(QueueItems(r, mill.data).size()) < MaxQueue(r, module, mill.id)) { target = &mill; break; }
+            if (static_cast<int>(QueueItems(r, mill.data).size()) < MaxQueue(r, module, mill.id) &&
+                QueueAvailable(r, module, mill.guid)) { target = &mill; break; }
         if (!target) {
             result.outcome = Outcome::Full;
-            result.sleepSeconds = NextFinish(r, mills, now);
+            result.wake = NextWake(r, mills, now, collect, result.collected > 0, confirmWait, collecting_);
             return result;
         }
         const auto steadyNow = Clock::now();
@@ -365,7 +405,7 @@ public:
             return result;
         }
         result.outcome = Outcome::Idle;
-        result.sleepSeconds = NextFinish(r, mills, now);
+        result.wake = NextWake(r, mills, now, collect, result.collected > 0, confirmWait, collecting_);
         return result;
     }
 
@@ -392,26 +432,22 @@ private:
         try { return std::stoi(reward.substr(first + 1, second == std::string::npos ? std::string::npos : second - first - 1)); }
         catch (...) { return 0; }
     }
-    // A mill is collected once its whole queue is done, never halfway.
-    static int Collect(Runtime& r, Object* module, const std::vector<Building>& mills, double now) {
+    // A mill is collected once its whole queue is done, never halfway. A failed or slow request
+    // is not repeated for the same mill within confirmWait; its retry time is the next wake.
+    int Collect(Runtime& r, Object* module, const std::vector<Building>& mills, double now, double confirmWait) {
         int collected{};
         for (const auto& mill : mills) {
             const auto queue = Progress(r, mill.data, now);
             if (queue.left != 0 || queue.done <= 0 || !CanReward(r, mill.data)) continue;
+            if (const auto it = collecting_.find(mill.guid);
+                it != collecting_.end() && std::chrono::duration<double>(Clock::now() - it->second).count() < confirmWait) continue;
+            collecting_[mill.guid] = Clock::now();
             auto guid = mill.guid;
             r.Invoke(r.Method(ProductModule, "ReqProductFinish", "System.Void",
                 {"System.UInt32", "System.Action<System.Int32,Protocal.Cs.SCProductFinish>"}), module, {&guid, nullptr});
             ++collected;
         }
         return collected;
-    }
-    static int NextFinish(Runtime& r, const std::vector<Building>& mills, double now) {
-        double best{};
-        for (const auto& mill : mills) {
-            const auto queue = Progress(r, mill.data, now);
-            if (queue.left > 0 && (best == 0 || queue.seconds < best)) best = std::max(queue.seconds, 1.0);
-        }
-        return static_cast<int>(std::ceil(best));
     }
     static Object* Units(Runtime& r, std::uint32_t value) {
         auto* array = r.Array(r.Class("System.UInt32"), 1);
@@ -426,6 +462,7 @@ private:
     }
     std::map<int, Entry> byCrop_;
     std::set<int> failed_;
+    std::map<std::uint32_t, Clock::time_point> collecting_;
     std::map<int, Clock::time_point> smartCooldown_;
     std::optional<Pending> pending_;
 };
