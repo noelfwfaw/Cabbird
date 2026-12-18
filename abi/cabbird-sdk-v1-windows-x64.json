@@ -152,7 +152,7 @@
     },
     {
       "name": "CabbirdUiServiceV1",
-      "size": 464,
+      "size": 472,
       "align": 8,
       "fields": [
         {
@@ -448,6 +448,11 @@
         {
           "name": "button_selected",
           "offset": 456,
+          "size": 8
+        },
+        {
+          "name": "combo",
+          "offset": 464,
           "size": 8
         }
       ]

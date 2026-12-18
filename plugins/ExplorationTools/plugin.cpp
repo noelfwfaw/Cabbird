@@ -273,6 +273,9 @@ const Json* NearestTarget(const Context& c, const Json& items, const Settings& s
     double best = std::numeric_limits<double>::infinity();
     constexpr const char* fields[]{"x", "y", "z"};
     for (const auto& row : items) {
+        // A borrowed position (live-pet) only drives the guide arrow; teleporting follows the
+        // table, which hides its button for those rows, so NextTarget skips them as well.
+        if (visited != nullptr && row.value("source", std::string{}) == "live-pet") continue;
         if ((onlyAvailable && !Available(row)) || (visited && visited->contains(TargetKey(row))) ||
             !HasPosition(row) || !MatchesTarget(c, row, settings, filter)) continue;
         double distance{};
@@ -463,10 +466,65 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
                 const bool creatures = selection.collectionGroup == 0 || selection.collectionGroup == 5;
                 const auto scene = model->report.at("region").value("scene_id", 0);
                 if ((starlinks || creatures) && (!selection.scene || selection.scene == scene) && model->report.contains("details")) {
-                    auto rows=c.radar.Items(access,c.targets);
+                    // The starlinks list holds the fixed exploration entries and the whole-map
+                    // radar's special kibo, not the living kibo and monsters of the scene
+                    // (source=live): those are not exploration progress, and listing them put
+                    // every wandering monster in front of the player. Their positions are still
+                    // useful - a starlink entry names a kibo id and has no position of its own, so
+                    // the nearest live monster of the same species lends it one, which keeps the
+                    // guide arrow on the starlink targets. Radar::Items() drops live rows itself
+                    // (and skips them for the proximity check) so a radar rare is not swallowed.
+                    // A borrowed position only feeds the minimap guide, so without the guide
+                    // nothing has to be resolved and no wild group has to be read.
+                    const bool place = starlinks && settings->guide;
+                    Json living = Json::array();
+                    auto rows = starlinks ? c.radar.Items(access, c.targets, false, place ? &living : nullptr) : c.radar.Items(access, c.targets);
+                    // Anchors are copied by value on purpose: the rows they come from are locals
+                    // of this tick, so a stored pointer would outlive its owner and be read after
+                    // the owner is gone.
+                    struct PetAnchor { double x{}, y{}, z{}; bool active{true}; };
+                    std::map<int, std::vector<PetAnchor>> located;
+                    if (place) {
+                        for (const auto& row : living)
+                            if (row.value("pet", 0) > 0)
+                                located[row.value("pet", 0)].push_back({row.value("x", 0.0), row.value("y", 0.0), row.value("z", 0.0), row.value("active", true)});
+                        // The whole-map enemy groups carry the same kibo ids, so a starlink entry
+                        // can be placed without the player walking up to it (the live list only
+                        // holds what is loaded around the player). Only groups that are active in
+                        // this scene qualify: a stale group would win the distance check and then
+                        // be filtered out as inactive, hiding the arrow of a kibo that does have
+                        // an active group or a live one nearby.
+                        for (const auto& target : c.targets.RouteRows())
+                            if (target.group == 5 && target.world == scene && target.active && !target.complete)
+                                for (const auto pet : target.pets)
+                                    if (pet > 0)
+                                        located[pet].push_back({target.position.x, target.position.y, target.position.z, true});
+                    }
                     for (auto& row : rows) {
                         if (starlinks) row["progress_metric"] = static_cast<unsigned>(ProgressMetric::Starlinks);
                         model->report["details"]["items"].push_back(std::move(row));
+                    }
+                    if (place && !located.empty()) {
+                        for (auto& item : model->report["details"]["items"]) {
+                            if (item.contains("x") || item.value("progress_metric", 0u) != static_cast<unsigned>(ProgressMetric::Starlinks)) continue;
+                            const auto known = located.find(item.value("pet", 0));
+                            if (known == located.end()) continue;
+                            double best = std::numeric_limits<double>::infinity();
+                            std::size_t chosen = known->second.size();
+                            for (std::size_t index{}; index < known->second.size(); ++index) {
+                                const auto& anchor = known->second[index];
+                                const double dx = anchor.x - player.position[0];
+                                const double dy = anchor.y - player.position[1];
+                                const double dz = anchor.z - player.position[2];
+                                const double distance = dx * dx + dy * dy + dz * dz;
+                                if (distance < best) { best = distance; chosen = index; }
+                            }
+                            if (chosen >= known->second.size()) continue;
+                            const auto& anchor = known->second[chosen];
+                            item["x"] = anchor.x; item["y"] = anchor.y; item["z"] = anchor.z;
+                            item["active"] = anchor.active;
+                            item["source"] = "live-pet";
+                        }
                     }
                     model->radarFailed=!c.radar.Error().empty();if(model->radarFailed)Failure(c,c.radar.Error());
                 }
@@ -840,14 +898,22 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                     constexpr std::uint32_t pageSize = 40;
                     const auto pages = std::max<std::uint32_t>(1, static_cast<std::uint32_t>((rows.size() + pageSize - 1) / pageSize));
                     c.settings.page = std::min(c.settings.page, pages - 1);
+                    const auto first = static_cast<std::size_t>(c.settings.page) * pageSize;
+                    const auto end = std::min(rows.size(), first + pageSize);
+                    // The action column is shared by every exploration and collection page, so its
+                    // title stays unless this page shows no teleport button at all (the starlink
+                    // page borrows positions and hides them).
+                    bool hasTeleport{};
+                    for (std::size_t index = first; index < end; ++index)
+                        if (HasPosition(*rows[index]) && rows[index]->value("source", std::string{}) != "live-pet") { hasTeleport = true; break; }
                     if (ui->begin_table(ui->user, StringView("exploration.targets"), 4, 0, 0, 0)) {
                         ui->table_next_row(ui->user);
                         for (const auto& label : {c.text.Text("table.name", "Target"), c.text.Text("table.id", "ID"),
-                                 c.text.Text("table.state", "State"), c.text.Text("table.action", "Action")}) {
+                                 c.text.Text("table.state", "State"),
+                                 hasTeleport ? c.text.Text("table.action", "Action") : std::string{}}) {
                             ui->table_next_column(ui->user); ui->text(ui->user, StringView(label));
                         }
-                        const auto end = std::min(rows.size(), static_cast<std::size_t>(c.settings.page + 1) * pageSize);
-                        for (std::size_t index = c.settings.page * pageSize; index < end; ++index) {
+                        for (std::size_t index = first; index < end; ++index) {
                             const auto& row = *rows[index];
                             const auto id = row.value<std::int64_t>("id", 0);
                             const auto metric = RowMetric(row);
@@ -863,7 +929,9 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                             if (row.contains("completed") && row["completed"].is_boolean())
                                 ui->text(ui->user, StringView(Completed(row) ? c.text.Text("state.complete", "Completed") : c.text.Text("state.incomplete", "Incomplete")));
                             ui->table_next_column(ui->user);
-                            if (HasPosition(row)) {
+                            // A borrowed position (live-pet) is a guess from a nearby wild group;
+                            // keep the arrow but leave the teleport button to real landmarks.
+                            if (HasPosition(row) && row.value("source", std::string{}) != "live-pet") {
                                 const auto category = std::to_string(static_cast<unsigned>(metric));
                                 const auto label = c.text.Text("action.teleport", "Teleport") + "##explore-" + category + "-" + std::to_string(id);
                                 if (ui->button(ui->user, StringView(label), 0, 0)) {

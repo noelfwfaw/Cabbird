@@ -9,8 +9,8 @@ std::string PluginLoadPolicyError(std::string_view id, std::string_view version)
         return "plugin has been retired by this host: " + std::string(id);
     }
     std::string_view minimum;
-    if (id == "cabbird.combat-tools") minimum = "1.2.0";
-    else if (id == "cabbird.damage-replay" || id == "cabbird.special-dorm-outfit") minimum = "1.1.0";
+    if (id == "cabbird.combat-tools" || id == "cabbird.special-dorm-outfit") minimum = "1.2.0";
+    else if (id == "cabbird.damage-replay") minimum = "1.1.0";
     else return {};
 
     const auto actual = ParseSemanticVersion(version);

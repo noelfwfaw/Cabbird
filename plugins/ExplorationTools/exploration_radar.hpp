@@ -48,16 +48,27 @@ public:
             rows_ = std::move(rows); reply_.Reset(a.r);
         } catch (...) { reply_.Reset(a.r); throw; }
     }
-    Json Items(Access& a, Targets& targets) {
-        Poll(a); Json result = Json::array();
-        for (auto& target : targets.Live(a, true)) {
-            target.area = Area(a, target.position); auto row = TargetJson(target);
-            result.push_back(std::move(row));
+    // includeLive: whether the living kibo and monsters of the scene go into the returned
+    // rows. liveOut, when given, still receives every living row so a caller can borrow
+    // positions from them. Only rows that are actually returned take part in the
+    // proximity de-duplication against the radar rows: with includeLive off, a radar row is
+    // never swallowed by a live row that the caller is about to discard.
+    Json Items(Access& a, Targets& targets, bool includeLive = true, Json* liveOut = nullptr) {
+        Poll(a); Json result = Json::array(); Json living = Json::array();
+        // Neither listing nor borrowing live rows means the scene scan has nothing to do.
+        if (includeLive || liveOut) for (auto& target : targets.Live(a, true)) {
+            if (includeLive) target.area = Area(a, target.position);
+            auto row = TargetJson(target);
+            if (liveOut && includeLive) result.push_back(row);
+            if (liveOut) living.push_back(std::move(row));
+            else result.push_back(std::move(row));
         }
+        if (liveOut) *liveOut = std::move(living);
         if (scene_ == a.Scene()) for (const auto& row : rows_) {
             bool duplicate{};
             const Vec3 point{row.at("x").get<float>(), row.at("y").get<float>(), row.at("z").get<float>()};
-            for (const auto& live : result) if (Distance(point, {live.at("x").get<float>(), live.at("y").get<float>(), live.at("z").get<float>()}) < 25) { duplicate = true; break; }
+            if (includeLive) for (const auto& live : result)
+                if (Distance(point, {live.at("x").get<float>(), live.at("y").get<float>(), live.at("z").get<float>()}) < 25) { duplicate = true; break; }
             if (!duplicate) result.push_back(row);
         }
         return result;

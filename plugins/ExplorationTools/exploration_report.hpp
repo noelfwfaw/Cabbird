@@ -196,7 +196,7 @@ public:
 private:
     static constexpr auto kStore = "Lens.Gameplay.UI.worldExplore.WorldExploreStore";
     struct Entry { int id{}, area{}, category{}; std::string name; ProgressMetric metric{}; std::optional<int> total, areaTotal; };
-    struct Detail { int id{}, area{}, entry{}, teleport{}, playable{}; std::string name, tag, kind; ProgressMetric metric{}; bool simple{}; };
+    struct Detail { int id{}, area{}, entry{}, teleport{}, playable{}; std::string name, tag, kind; ProgressMetric metric{}; bool simple{}; int pet{}; };
     struct Config { int scene{}, map{}; unsigned revision{}; std::vector<Entry> entries; std::vector<Detail> details; Json areas = Json::array(), groups = Json::array(); };
     struct Progress { std::optional<int> count; std::optional<bool> complete; };
     struct Stat { std::optional<int> count{0}, total{0}; };
@@ -357,7 +357,17 @@ private:
                 } else if (entry.metric == ProgressMetric::PhotoSpots) {
                     const auto parts = a.Ints(a.Get(row, "condition")); if (parts.size() >= 3 && parts[0] == 13059 && parts[1] == scene) teleport = parts[2];
                 } else if (type == 9) tag = T("runtime.73", "Special kibo");
-                add({entry.id, entry.area, entry.id, teleport, 0, name, tag, "mission", entry.metric});
+                Detail detail{entry.id, entry.area, entry.id, teleport, 0, name, tag, "mission", entry.metric};
+                // The kibo species id: the guide borrows a live monster's position by this id.
+                if (entry.metric == ProgressMetric::Starlinks) {
+                    const auto kibos = a.Ints(a.Get(row, "kibo"));
+                    if (!kibos.empty()) detail.pet = kibos.front();
+                    if (!detail.pet) {
+                        const auto parts = a.Ints(a.Get(row, "condition"));
+                        if (parts.size() >= 3 && parts[0] == 12040) detail.pet = parts[2];
+                    }
+                }
+                add(std::move(detail));
             }
             if (entry.category > 0) groupIds.insert(entry.category);
             result.entries.push_back(std::move(entry));
@@ -441,7 +451,7 @@ private:
             Json row{{"id", detail.id}, {"progress_metric", static_cast<unsigned>(detail.metric)}, {"area_id", detail.area},
                 {"name", label != markNames.end() && !label->second.empty() ? label->second : detail.name}, {"tag", detail.tag},
                 {"completed", complete ? Json(*complete) : Json(nullptr)}, {"teleport_id", detail.teleport > 0 ? Json(detail.teleport) : Json(nullptr)},
-                {"play_id", detail.playable > 0 ? Json(detail.playable) : Json(nullptr)}};
+                {"play_id", detail.playable > 0 ? Json(detail.playable) : Json(nullptr)}, {"pet", detail.pet}};
             Vec3 point{};
             if (detail.teleport > 0 && Position(a, scene, detail.teleport, point)) {
                 row["x"] = point.x; row["y"] = point.y; row["z"] = point.z; row["active"] = Active(a, detail.teleport);

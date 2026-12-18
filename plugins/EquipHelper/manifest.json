@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 2,
+  "id": "sakuya.equip-helper",
+  "name": "Equip Helper",
+  "description": "Sorts accessories and soul essences by rarity, slot, set, quality and score. Locks the items a lock rule matches and smelts or decomposes the items a smelt rule matches, one request at a time at a configurable pace, after a second confirmation. Equipped and locked items are never smelted, and enhanced, starred, gold and legend accessories stay protected unless lifted.",
+  "author": "Sakuya",
+  "license": "AGPL-3.0-only",
+  "version": "0.1.0",
+  "entry": "plugin.dll",
+  "api": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "games": [
+    "ap"
+  ],
+  "builds": [
+    "ap-*"
+  ],
+  "loadPhase": "game-ready",
+  "services": [
+    {
+      "id": "cabbird.core",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.ui",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.window",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.config",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.scheduler",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.localization",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.game-lifecycle",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.il2cpp",
+      "minVersion": 2
+    }
+  ],
+  "capabilities": [
+    "ui",
+    "ui-window",
+    "configuration",
+    "scheduler",
+    "unity-il2cpp"
+  ]
+}

@@ -19,10 +19,12 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <ctime>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -415,8 +417,8 @@ private:
         }
     }
 
-    void TickHatch(Runtime& r) {
-        const auto [sent, collected, cancelled, skipped, missingCard, cardError] =
+    std::optional<home_schedule::Wake> TickHatch(Runtime& r) {
+        const auto [sent, collected, cancelled, skipped, missingCard, cardError, wake] =
             hatchery_.Tick(r, hatchRun_.eggKinds, settingsSeen_.hatchCollect != 0, settingsSeen_.confirmWait);
         if (!cardError.empty() && !hatchCardWarned_) {
             hatchCardWarned_ = true;
@@ -444,9 +446,11 @@ private:
             hatching_ = false;
             Note(T("workshop.log.no_stake", "Hatching stopped: no hatch stake in the home"));
         }
+        if (!hatching_ || hatchHome_.waiting) return std::nullopt;
+        return wake;
     }
 
-    void TickCook(Runtime& r) {
+    std::optional<home_schedule::Wake> TickCook(Runtime& r) {
         std::vector<std::pair<Order, int>> orders;
         for (const auto& job : cookRun_.cook) {
             const auto left = local_.cookLeft.find(job.recipe);
@@ -467,9 +471,11 @@ private:
             settingsSeen_.confirmWait);
         Account(result, local_.cookLeft, local_.cooked, cooking_, cookHome_, false, local_.pots, settingsSeen_.cookCollect != 0,
             [&](int key) { return RecipeName(key); }, kCookMessages);
+        if (!cooking_ || cookHome_.waiting) return std::nullopt;
+        return result.wake;
     }
 
-    void TickGoods(Runtime& r) {
+    std::optional<home_schedule::Wake> TickGoods(Runtime& r) {
         if (goodsRun_.goodsMode == 1) {
             std::set<int> rising;
             for (const auto& good : local_.goods) if (good.price > 0 && !good.locked) rising.insert(good.id);
@@ -501,6 +507,8 @@ private:
         // The rising mode keeps running for the next day's goods.
         Account(result, local_.goodsLeft, local_.crafted, crafting_, goodsHome_, goodsRun_.goodsMode == 1, local_.benches,
             settingsSeen_.goodsCollect != 0, [&](int key) { return GoodName(key); }, kGoodsMessages);
+        if (!crafting_ || goodsHome_.waiting) return std::nullopt;
+        return result.wake;
     }
 
     // Applies one order tick to a cooking or goods run and stops it when it is done or stuck (endless: never).
@@ -630,9 +638,16 @@ private:
                     // Collect toggles, interval and confirm wait follow the latest settings; targets stay as started.
                     p.nextTick_ = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<float>(p.settingsSeen_.interval));
                     p.Refresh(runtime, p.local_.detail, p.settingsSeen_);
-                    if (p.hatching_) p.TickHatch(runtime);
-                    if (p.cooking_) p.TickCook(runtime);
-                    if (p.crafting_) p.TickGoods(runtime);
+                    double pause = std::numeric_limits<double>::infinity();
+                    const auto observe = [&](const std::optional<home_schedule::Wake>& wake) {
+                        if (wake) pause = std::min(pause, home_schedule::PauseSeconds(*wake, p.settingsSeen_.interval));
+                    };
+                    if (p.hatching_) observe(p.TickHatch(runtime));
+                    if (p.cooking_) observe(p.TickCook(runtime));
+                    if (p.crafting_) observe(p.TickGoods(runtime));
+                    if (p.Running() && std::isfinite(pause))
+                        p.nextTick_ = Clock::now() +
+                            std::chrono::milliseconds(static_cast<long long>(pause * 1000.0 + 0.5));
                     // Every running task waits for the home: look again in a while, not every interval.
                     if (p.Running() && (!p.hatching_ || p.hatchHome_.waiting) && (!p.cooking_ || p.cookHome_.waiting) &&
                         (!p.crafting_ || p.goodsHome_.waiting))
@@ -944,7 +959,7 @@ private:
     void DrawOptions() {
         auto& s = settings_;
         ui_->set_next_item_width(ui_->user, 160);
-        ui_->slider_float(ui_->user, StringView(T("workshop.option.interval", "Check interval (s)")), &s.interval, kInterval.low, kInterval.high);
+        ui_->slider_float(ui_->user, StringView(T("workshop.option.interval", "Fallback check interval (s)")), &s.interval, kInterval.low, kInterval.high);
         s.interval = std::clamp(s.interval, kInterval.low, kInterval.high);
         ui_->set_next_item_width(ui_->user, 160);
         ui_->slider_float(ui_->user, StringView(T("workshop.option.confirm", "Request confirm wait (s)")), &s.confirmWait,

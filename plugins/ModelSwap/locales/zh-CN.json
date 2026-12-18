@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "window.title": "角色模型替换",
+    "plugin.description": "用游戏内已有角色、奇波或 NPC 模型替换目标角色模型，仅在本机显示",
+    "enabled": "启用本机模型替换",
+    "source.category": "来源类别",
+    "source": "来源模型",
+    "target": "目标角色",
+    "select.none": "选择模型",
+    "unnamed.model": "未命名模型",
+    "category.character": "角色",
+    "category.kibo": "奇波",
+    "category.npc": "NPC",
+    "category.other": "其他",
+    "empty": "当前没有可用的游戏模型",
+    "same": "来源模型和目标角色必须不同",
+    "restore": "强制恢复原模型",
+    "source.search": "搜索来源模型",
+    "target.search": "搜索目标角色",
+    "error": "错误：{0}"
+  }
+}

@@ -23,7 +23,6 @@
 > 把窗口句柄或字体句柄留到下一帧再用，是未定义行为。
 
 ## 2. `cabbird.ui`（v1）入口
-
 按头文件顺序（**顺序即 ABI**，新入口只能追加在末尾）：
 
 **窗口与布局**：`set_next_window_size`、`begin_window`、`end_window`、
@@ -31,7 +30,7 @@
 `separator`、`begin_child`、`end_child`
 
 **基本控件**：`text`、`button`、`button_enabled`、`checkbox`、`slider_float`、`input_uint32`、
-`input_double`、`input_text`、`color_edit4`、`text_link`
+`input_double`、`input_text`、`color_edit4`、`text_link`、`combo`
 
 **容器**：`begin_table`、`table_next_row`、`table_next_column`、`end_table`、
 `begin_menu`、`end_menu`、`open_popup`、`begin_popup_modal`、`end_popup`、
@@ -41,10 +40,7 @@
 
 **世界空间绘制**：`draw_entity_bbox`、`draw_entity_box3d`、`draw_entity_label`
 
-本版 UI 表采用 Anomaly 3.1.2 的完整规范顺序，仅替换产品前缀：共 56 个函数入口，
-Windows x64 下 `text_wrapped` 位于偏移 336，完整表为 464 字节。
-旧 Cabbird 表中的 `combo` 已移除；这是一次破坏性迁移，插件必须使用本版 SDK 重新编译，
-不能将旧表按原字段布局直接使用。ABI 快照记录当前规范布局。
+`combo` 是追加的下拉选择控件，Windows x64 下位于偏移 464，完整表为 472 字节。
 
 | 可选入口 | 合同 |
 |---|---|
@@ -59,7 +55,7 @@ Windows x64 下 `text_wrapped` 位于偏移 336，完整表为 464 字节。
 | `draw_screen_primitives` | 在 `on_draw` 内批量绘制位于宿主插件窗口下方的屏幕图元 |
 | `checkbox_square` | 方形复选框，值变化时返回 1 |
 | `button_selected` | 带选中状态和禁用状态的按钮；标签可换行，高度为 0 时按内容确定 |
-
+| `combo` | 下拉选择；选项数组和每个字符串视图仅借用至本次调用结束，`selected_index` 在合法选择变化时回写 |
 访问每个可选尾字段前，必须同时检查 `struct_size` 和函数指针，不能要求旧宿主提供新表的 `sizeof`：
 
 ```c

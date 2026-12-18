@@ -1463,6 +1463,47 @@ int CABBIRD_CALL DrawScreenPrimitives(
     return 1;
 }
 
+int CABBIRD_CALL Combo(void*, CabbirdStringViewV1 label,
+    const CabbirdStringViewV1* items, const std::size_t item_count,
+    std::size_t* selected_index) {
+    try {
+        if (items == nullptr || selected_index == nullptr || item_count == 0U ||
+            item_count > static_cast<std::size_t>((std::numeric_limits<int>::max)()) ||
+            *selected_index >= item_count) return 0;
+        const std::string label_text = Copy(label);
+        const std::string preview = Copy(items[*selected_index]);
+        bool changed{};
+        if (ImGui::BeginCombo(label_text.c_str(), preview.c_str())) {
+            struct EndCombo {
+                ~EndCombo() { ImGui::EndCombo(); }
+            } end_combo;
+            if (ImGui::IsWindowAppearing()) {
+                ImGui::SetScrollY(static_cast<float>(*selected_index) * ImGui::GetTextLineHeightWithSpacing());
+            }
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(item_count));
+            clipper.IncludeItemByIndex(static_cast<int>(*selected_index));
+            while (clipper.Step()) {
+                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                    const auto index = static_cast<std::size_t>(i);
+                    const std::string text = Copy(items[index]);
+                    const bool selected = index == *selected_index;
+                    ImGui::PushID(i);
+                    if (ImGui::Selectable(text.c_str(), selected) && !selected) {
+                        *selected_index = index;
+                        changed = true;
+                    }
+                    if (selected) ImGui::SetItemDefaultFocus();
+                    ImGui::PopID();
+                }
+            }
+        }
+        return changed ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
 const CabbirdUiServiceV1 kUiService{
     sizeof(CabbirdUiServiceV1), CABBIRD_UI_SERVICE_V1_VERSION, nullptr,
     SetNextWindowSize, BeginWindow, EndWindow, Text, Button, DrawEntityBbox,
@@ -1476,7 +1517,7 @@ const CabbirdUiServiceV1 kUiService{
     TextWrapped, BeginChildAutoFitY, SliderFloatEnabled, SetNextItemWidth,
     OverlayViewportSize, OverlayGlass, OverlayRectFilled, OverlayLine, OverlayCircle,
     OverlayRingSector, OverlayMeasureText, OverlayText, OverlayGlassRingSector,
-    DrawScreenPrimitives, CheckboxSquare, ButtonSelected};
+    DrawScreenPrimitives, CheckboxSquare, ButtonSelected, Combo};
 
 }  // namespace
 

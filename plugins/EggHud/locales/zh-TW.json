@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "font.label": "標記字級（%）",
+    "window.title": "野外奇波蛋",
+    "plugin.description": "標出目前地圖已確認的野外奇波蛋、距離和已知品質",
+    "range.label": "範圍（公尺）",
+    "icons.label": "顯示頭像和蛋圖示",
+    "debug.label": "記錄掃描結果",
+    "scan.visible": "目前地圖 {0} 枚 / 現場可見 {1} 枚 / 範圍內 {2} 枚 / 已標記 {3} 枚",
+    "mark.live": "{0}m",
+    "mark.map": "約 {0}m",
+    "scan.empty": "目前地圖未發現已確認的奇波蛋",
+    "scan.unavailable": "本次未能完整核實目前地圖的奇波蛋"
+  }
+}

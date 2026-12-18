@@ -3,6 +3,7 @@
 // Native home requests and snapshots from CarolBcsi/Kibo world.cpp
 // BindHomeMetadata, Farm, Ranch, Collect and Snapshot, AGPL-3.0-only
 #include "cabbird/plugin_support/native_runtime.hpp"
+#include "action_pacing.hpp"
 #include "reward_mute.hpp"
 
 #include <algorithm>
@@ -48,6 +49,7 @@ struct State {
     std::map<std::tuple<std::uint32_t, std::uint32_t, bool>, std::uint64_t> drops;
     std::uint64_t buildings{}, collect{}, inventory{};
     bool loudCollect{};  // the quiet collection failed on this client: the game's own "collect all" is used
+    home_pacing::WaveTimer harvestWave, ranchWave;
 
     void Clear() { *this = {}; }
 };
@@ -169,6 +171,11 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
     auto* store = Static(r, HomeStore, "GetStore", HomeStore);
     if (!store) return {};
     if (state.owner != owner) { state.Clear(); state.owner = owner; }
+    const bool autoRanch = settings.ranch;
+    // Stagger only the first automatic ranch wave. A manual collect bypasses it below.
+    if (autoRanch && !force && !state.ranchWave.Scheduled()) {
+        state.ranchWave.Defer(now, home_pacing::kAutoRanchInitialDelayMs);
+    }
     if (farm) settings.water = settings.harvest = settings.replant = true;
     if (force) settings.ranch = true;
     auto* buildsObject = Call(r, store, "GetBuildDatas", "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeBuildData>");
@@ -177,13 +184,16 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
     result.valid = true;
     // Before the request: the window stays closed even if this tick fails after sending it.
     const auto claiming = [&] { result.claimed = true; if (mute) MuteWindow::Claim(); };
+    const bool harvestWaveOpen = settings.harvest && state.harvestWave.Due(now, farm);
     std::uint32_t seed{};
     bool seedLoaded{}, inventoryPlanted{};
     if (inventory) {
         PlantInventory(r, InventorySeed(r));
         seedLoaded = inventoryPlanted = true;
     }
-    unsigned sent{};
+    unsigned harvestSent{}, careSent{};
+    const unsigned careLimit = farm ? home_pacing::kAutoHarvestWave : 2u;
+    bool harvestOverflow{};
     for (auto* build : builds) {
         if (!build) continue;
         auto* crop = r.Ref(build, "crop", Crop);
@@ -199,17 +209,19 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
             const auto finish = r.Read<std::uint32_t>(crop, "finishTime", "System.UInt32");
             if (finish && (!result.nextCrop || finish < result.nextCrop)) result.nextCrop = finish;
         }
-        if (sent >= (farm ? 24u : 2u)) continue;
         const auto id = r.Read<std::uint32_t>(build, "guid", "System.UInt32");
         bool quiet = false;
-        if (settings.harvest && current == 4 && Due(state.harvest, id, now)) {
+        if (settings.harvest && harvestWaveOpen && current == 4 && Due(state.harvest, id, now)) {
+            if (harvestSent >= home_pacing::kAutoHarvestWave) { harvestOverflow = true; continue; }
             state.harvest[id] = now + 5000;
             claiming();
-            Call(r, crop, "Req_Harvest", "System.Void", {"Azur.Gameplay.Core.Net.OnNetMsgCallback", "System.Boolean"}, {nullptr, &quiet}); ++sent;
+            Call(r, crop, "Req_Harvest", "System.Void", {"Azur.Gameplay.Core.Net.OnNetMsgCallback", "System.Boolean"}, {nullptr, &quiet}); ++harvestSent;
         } else if (settings.water && thirsty && Due(state.water, id, now)) {
+            if (careSent >= careLimit) continue;
             state.water[id] = now + 5000;
-            Call(r, crop, "Req_Water", "System.Void", {"System.Boolean"}, {&quiet}); ++sent;
+            Call(r, crop, "Req_Water", "System.Void", {"System.Boolean"}, {&quiet}); ++careSent;
         } else if (settings.replant && current == 0 && Due(state.plant, id, now)) {
+            if (careSent >= careLimit) continue;
             if (!seedLoaded) { seed = SelectedSeed(r, store, state, now, inventoryPlanted); seedLoaded = true; }
             if (inventoryPlanted) continue;
             if (!seed) for (auto* candidate : builds) {
@@ -222,21 +234,28 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
             }
             if (seed) {
                 state.plant[id] = now + 6000;
-                Call(r, crop, "Req_Plant", "System.Void", {"System.UInt32", "System.Boolean", "System.Collections.Generic.List<System.UInt32>"}, {&seed, &quiet, nullptr}); ++sent;
+                Call(r, crop, "Req_Plant", "System.Void", {"System.UInt32", "System.Boolean", "System.Collections.Generic.List<System.UInt32>"}, {&seed, &quiet, nullptr}); ++careSent;
             }
         }
     }
+    // Only a fully drained wave earns the minute of quiet. A capped scan retries shortly so its
+    // tail cannot starve behind the harvest cap. Care work has its own quota and never holds it up.
+    if (harvestWaveOpen) state.harvestWave.Finish(now, home_pacing::kAutoHarvestPeriodMs, harvestOverflow);
     if (settings.ranch || inspect) {
         const auto ranches = r.Items(Call(r, store, "get_HomeRanchDataDic", "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeRanchData>"), 4096);
         unsigned ranchSent{};
-        const auto limit = force ? 16u : 3u;
+        const bool ranchWaveOpen = settings.ranch && (force || state.ranchWave.Due(now));
+        bool ranchOverflow{};
         for (auto* ranch : ranches) {
             if (!ranch) continue;
             auto id = r.Read<std::uint32_t>(ranch, "blockId", "System.UInt32");
-            if (settings.ranch && ranchSent < limit && Due(state.ranch, id, now) && Predicate(r, ranch, "CanReward")) {
-                state.ranch[id] = now + 6000;
-                claiming();
-                Call(r, store, "ReqRanchStoredRewards", "System.Void", {"System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback"}, {&id, nullptr}); ++ranchSent;
+            if (ranchWaveOpen && Due(state.ranch, id, now) && Predicate(r, ranch, "CanReward")) {
+                if (ranchSent >= home_pacing::kAutoRanchWave) ranchOverflow = true;
+                else {
+                    state.ranch[id] = now + 6000;
+                    claiming();
+                    Call(r, store, "ReqRanchStoredRewards", "System.Void", {"System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback"}, {&id, nullptr}); ++ranchSent;
+                }
             }
             for (bool egg : {false, true}) {
                 auto* dict = r.Ref(ranch, egg ? "eggs" : "drops", egg
@@ -246,16 +265,18 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
                 const auto drops = r.Items(dict, 4096);
                 (egg ? result.eggs : result.ranchDrops) += drops.size();
                 for (auto* drop : drops) {
-                    if (!settings.ranch || ranchSent >= limit || !drop) continue;
+                    if (!ranchWaveOpen || !drop) continue;
                     auto guid = r.Read<std::uint32_t>(drop, "guid", "System.UInt32");
                     const auto key = std::make_tuple(id, guid, egg);
                     if (!Due(state.drops, key, now)) continue;
+                    if (ranchSent >= home_pacing::kAutoRanchWave) { ranchOverflow = true; continue; }
                     state.drops[key] = now + 5000;
                     claiming();
                     Call(r, store, "Req_PickRanchDrop", "System.Void", {"System.UInt32", "System.UInt32", "System.Boolean", "System.Action"}, {&id, &guid, &egg, nullptr}); ++ranchSent;
                 }
             }
         }
+        if (ranchWaveOpen) state.ranchWave.Finish(now, home_pacing::kAutoRanchPeriodMs, ranchOverflow);
     }
     if (settings.collect || force) {
         if ((force || now >= state.buildings) && Predicate(r, store, "QueryCanReceiveAnyRewardInHomeCenter")) {

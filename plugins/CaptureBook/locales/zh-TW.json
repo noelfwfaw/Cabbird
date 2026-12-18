@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "window.title": "捕捉圖鑑",
+    "plugin.description": "顯示附近尚未完成圖鑑的可捕捉奇波及進度",
+    "range.label": "範圍（公尺）",
+    "icons.label": "顯示奇波頭像",
+    "debug.label": "記錄掃描結果",
+    "scan.nearest": "只標記最近的 8 種奇波",
+    "scan.visible": "標記 {0} 種 / 範圍內未集滿 {1} 種",
+    "mark.live": "{0} {1}/{2} · {3}m",
+    "mark.estimated": "{0} {1}/{2} · 約{3}m"
+  }
+}

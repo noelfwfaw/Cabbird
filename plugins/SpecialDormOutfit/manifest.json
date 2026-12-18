@@ -4,8 +4,8 @@
   "name": "Special Dorm Outfit",
   "author": "Lazarites",
   "license": "AGPL-3.0-only",
-  "version": "1.1.0",
-  "description": "Owned special dorm outfits with world animation, cloth fitting, independent opacity and rigid accessories.",
+  "version": "1.2.0",
+  "description": "Wear owned special dorm outfits outside the dorm, with extra fitting and opacity controls for supported looks.",
   "entry": "plugin.dll",
   "api": {
     "major": 1,

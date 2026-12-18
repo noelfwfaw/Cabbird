@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "window.title": "捕捉图鉴",
+    "plugin.description": "显示附近尚未完成图鉴的可捕捉奇波及进度",
+    "range.label": "范围（米）",
+    "icons.label": "显示奇波头像",
+    "debug.label": "记录扫描结果",
+    "scan.nearest": "只标记最近的 8 种奇波",
+    "scan.visible": "标记 {0} 种 / 范围内未集满 {1} 种",
+    "mark.live": "{0} {1}/{2} · {3}m",
+    "mark.estimated": "{0} {1}/{2} · 约{3}m"
+  }
+}

@@ -6,10 +6,12 @@
 | 插件 | 插件 ID | 作者 | 功能 |
 | --- | --- | --- | --- |
 | Entity Overlay | `cabbird.entity-overlay` | Cabbird / CarolBicsi | 实体框、标签、分类与距离筛选 |
+| 捕捉图鉴（Capture Book） | `cabbird.capture-book` | CarolBicsi | 显示附近还未抓满的物种及已捕捉次数 |
 | IL2CPP Dump | `cabbird.unity-dump` | Cabbird | IL2CPP 类型资料、明文 metadata 与资源清单导出 |
 | Lua Console | `cabbird.lua-console` | Cabbird | 运行本机 Lua 脚本，仅开发者模式显示 |
 | Player Coordinates | `cabbird.player-coords` | Cabbird | 读取玩家坐标、持续或手动刷新 |
 | 状态条（Status Bar） | `b1ank.status-bar` | b1ank | 玻璃状态条、帧率与 1% Low、时间及 CPU/GPU/内存指标 |
+| 野外奇波蛋（Wild Egg HUD） | `cabbird.egg-hud` | CarolBicsi | 标出当前地图的有效奇波蛋，区分地图记录与现场实物 |
 | 帧率解锁（FPS Unlock） | `uiharu.fps-unlock` | Uiharu | 解锁帧率上限并关闭垂直同步 |
 | Player Teleport | `cabbird.player-teleport` | Cabbird | 坐标、地图光标、任务追踪、标记点与自定义点位传送 |
 | FakeUID | `cabbird.fake-uid` | Cabbird | 替换本地 UID 水印文本 |
@@ -18,6 +20,7 @@
 | Move Speed | `cabbird.move-speed` | Cabbird | 角色及坐骑移动倍率、飞行坐骑升降倍率 |
 | 全局速度（Global Speed） | `uiharu.global-speed` | Uiharu | 缩放全局时间速度 |
 | 角色模型放大（Character Scale） | `cabbird.character-scale` | Cabbird | 放大或缩小当前受控角色的模型，可让相机跟随 |
+| 角色模型替换（Model Swap） | `cabbird.model-swap` | Cabbird | 用游戏内已有角色模型替换目标角色模型，仅在本机显示 |
 | Story Tools | `cabbird.story-tools` | Cabbird | 剧情、选项、教学与引导处理、任务脱困及已达标奖励领取 |
 | Free Flight | `cabbird.free-flight` | Cabbird | 镜头方向自由移动、升降与悬停 |
 | God Mode | `cabbird.god-mode` | Cabbird | 当前受控英雄的游戏原生无敌效果 |
@@ -35,7 +38,7 @@
 | 战斗工具（Combat Tools） | `cabbird.combat-tools` | Cabbird / Sakuya | 能量、隐身、捕捉冷却、脱战、怪物行为、无限冲刺和奇波擂台（对战 NPC） |
 | Buff 管理（Buff Tools） | `carolbicsi.buff-tools` | CarolBicsi | 原生 Buff 筛选、收藏、应用与停用 |
 | 试用奇波（Trial Kibo） | `wz.trial-kibo` | W//Z | 本地试用奇波、属性、因子、皮肤、预设、编队与骑乘 |
-| 特殊宿舍服装（SpecialDormOutfit） | `cabbird.special-dorm-outfit` | Lazarites | 小玉与米砂已拥有的专属宿舍造型、衣物贴合、原生骨骼动态及分部位不透明度 |
+| 特殊宿舍服装（SpecialDormOutfit） | `cabbird.special-dorm-outfit` | Lazarites | 自动发现专属宿舍造型，确认拥有后外穿，特定造型支持衣物贴合与分部位不透明度 |
 | 奇波家园（Home Inventory） | `carolbicsi.home-inventory` | CarolBicsi | 背包、种子、建筑与奇波资料导出，筛选并确认分批放生 |
 | 奇波放生（Kibo Release） | `cabbird.kibo-release` | Cabbird | 按规则放生仓库奇波，并导出包裹、家园与奇波数据 |
 | 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya | 浇水、收获、补种、牧场与家园奖励，石磨加工作物，孵蛋、烹饪与制作商品 |
@@ -46,6 +49,7 @@
 | 路线捕捉（Route Capture） | `sakuya.route-capture` | Sakuya | 附近、全图、补图鉴、记录点捕捉与击杀任务 |
 | 抓工作奇波（Work Kibo） | `lienchu.work-kibo` | Sakuya / Lienchu | 按工种勾选奇波并规划路线捕捉，检查工种评分，可选放生未达标的个体 |
 | 首领巡回（Boss Kibo） | `sakuya.boss-kibo` | Sakuya | 两张大地图的首领点轮流传送，捕捉勾选的特殊个体首领，击杀其余首领，按轮数重复 |
+| 装备助手（Equip Helper） | `sakuya.equip-helper` | Sakuya | 按规则批量锁定饰品与灵子，二次确认后熔炼或分解其余物品 |
 | 地图标记（Map Markers） | `carolbicsi.map-markers` | CarolBicsi | 探索点、奇波蛋和每日宝箱筛选、传送与交互 |
 | 探索工具（Exploration Tools） | `cabbird.exploration-tools` | Cabbird / sunxiaoshou / Sakuya / CarolBicsi | 探索进度与分类明细、自动探索、传送点解锁和小地图指引 |
 | 稀有度扫描（Rarity Scan） | `carolbicsi.rarity-scan` | CarolBicsi | 全地图扫描、分组巡回、去重与按条件捕捉 |
@@ -99,9 +103,11 @@
 | 插件 | 配置文件 |
 | --- | --- |
 | Entity Overlay | `config-entity-overlay-settings.json` |
+| 捕捉图鉴（Capture Book） | `config-cabbird.capture-book.json` |
 | IL2CPP Dump | `config-unity-dump-settings.json` |
 | Player Coordinates | `config-player-coordinates-settings.json` |
 | 状态条（Status Bar） | `config-status-bar-settings.json` |
+| 野外奇波蛋（Wild Egg HUD） | `config-cabbird.egg-hud.json` |
 | 帧率解锁（FPS Unlock） | `config-fps-unlock-settings.json` |
 | Player Teleport | `config-player-teleport-settings.json` |
 | FakeUID | `config-fake-uid-settings-v1.json` |
@@ -121,10 +127,12 @@
 | 更好的动作（BetterPose） | `config-better-pose-settings.json` |
 | 相机工具（Camera Tools） | `config-camera-tools-settings.json` |
 | 第一人称视角（First Person） | `config-first-person-settings.json` |
+| 角色模型替换（Model Swap） | `config-model-swap-categories-settings.json` |
 | 特殊宿舍服装（SpecialDormOutfit） | `config-special-dorm-outfit-settings.json` |
 | 家园奇波排班 | `config-home-kibo-planner-settings.json` |
 | 抓工作奇波 | `config-work-kibo-settings.json` |
 | 首领巡回 | `config-boss-kibo-settings.json` |
+| 装备助手 | `config-equip-helper-settings.json` |
 
 下列各节列出的设置在加载插件时恢复，编辑后由后台 Worker 保存，停止时补存尚未落盘的改动。
 旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
@@ -163,6 +171,14 @@ Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Fli
 停用或切图时清理扫描。远处目标使用游戏刷新坐标，不要求对应实体已加载，近处也保留同款引导图标。
 捕获与目标失效由游戏原有流程更新，停用时恢复原生距离范围，插件加载开关由宿主保存。
 
+## 捕捉图鉴（Capture Book）
+
+在大世界主界面显示图鉴捕获次数还未达到 5 次的可捕捉奇波。每种只标记最近的一处，默认显示范围内全部未集齐的种类，勾选「只标记最近的 8 种奇波」可精简标记。设置窗口列出范围内的种类数量和最近五种的进度。例如 `2/5` 表示还差 3 次。距离带「约」时，位置来自怪群中心，实际个体可能在附近。
+
+默认范围为 1500 米，可调整至 50–6000 米。距离包含高度差。打开全屏菜单或进入副本时，标记会隐藏。
+
+取消「显示奇波头像」后，标记使用圆点，名称、捕获进度、距离和方向仍会显示。
+
 ## Entity Overlay
 
 显示实体框、名称、距离、血量、韧性、闪光标识与方向线，可分别筛选未分类、玩家、怪物、NPC 和世界实体。
@@ -191,6 +207,18 @@ Lua 清单列出 `Lua/<架构>/src/` 下的 `.lua.bytes` 模块及其模块名�
 默认输出为 `C:\AzurPromilia-dump.cs` 和 `C:\global-metadata.decrypted.dat`。
 保存项：字段、方法、属性与接口开关、metadata 恢复开关、方法程序集筛选、两个输出路径、清单目录及窗口尺寸。
 已有配置缺少属性、接口开关时，两项保持关闭。
+
+## 野外奇波蛋（Egg HUD）
+
+「标记字号」可以从 75% 调到 220%，默认 125%。调大后名称和距离一起放大，行间距会随字号变化。
+
+「当前地图」统计本图有效的野外蛋，包含远处尚未加载模型的地图记录。「现场可见」只统计附近确认到的实物。距离带「约」的是地图位置，靠近后改用实际位置。候选刷新点、解谜鸟窝和已取走的蛋不会算在有效数量里。
+
+「范围内」按设置的距离筛选，默认为 5000 米，可调至 50–50000 米。「已标记」是本轮画面上的标记数。箭头指向视野外的目标。插件无法完整读取地图时，会提示本次核实未完成。
+
+距离数字从品质 1 到 6 依次为白、绿、浅蓝、淡紫、金橙和珊瑚红。灰色表示无法确认品质。紫色描边表示名称带有特殊前缀，拾取前无法据此确认个体资质。图标优先显示能唯一匹配的头像，其次为属性蛋图标和通用蛋图标。
+
+需要排查漏标时，在「野外奇波蛋」勾选「记录扫描结果」。日志中的 `records` 是地图有效记录数，`loaded_eggs` 是现场可见数，`in_range` 是距离筛选后的数量，`displayed` 是本轮成功投影的数量，`previous_frame_icons` 是上一帧实际绘制成功的图标数。
 
 ## Player Coordinates
 
@@ -510,9 +538,9 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 
 ## 特殊宿舍服装（SpecialDormOutfit）
 
-只处理小玉与米砂已拥有的专属宿舍造型，普通宿舍睡衣不在选单中。游戏背包同步后必须检测到对应睡衣物品的实际数量大于零，且该物品的睡衣模型必须与选中造型匹配，才提供应用开关；未拥有或尚无法确认时不替换模型，已有显示模型也会恢复。展开角色条目并勾选是否应用后，点击窗口顶部“应用／重建已选造型”；重新加载插件后仍需手动应用。全局设置包括总开关、角色界面／PV 模型和衣物惯性，随应用按钮生效。
+按游戏表自动发现本机角色的专属宿舍造型，普通宿舍睡衣不在选单中。进入自己的宿舍后，以游戏同步的宿舍拥有记录逐项确认造型，已拥有的造型才提供应用开关。失去拥有状态或无法确认时，恢复已有的显示模型。展开角色条目并勾选是否应用后，点击窗口顶部“应用／重建已选造型”；重新加载插件后仍需手动应用。全局设置包括总开关、角色界面／PV 模型和衣物惯性，随应用按钮生效。
 
-已应用造型的衣物不透明度和本地肤色覆盖实时更新，不需要重新应用。小玉分为双层蕾丝袖子、外衣与装饰、内裤、丝袜四组；米砂分为外衣与装饰、内裤、丝袜三组，均为 0–100%，眼罩独立跟随头部且不参与透明度调整。设置由宿主保存，停用时恢复原模型。
+小玉、米砂的特定造型支持实时衣物不透明度和本地肤色覆盖。其他造型使用通用的骨骼映射。小玉分为双层蕾丝袖子、外衣与装饰、内裤、丝袜四组；米砂分为外衣与装饰、内裤、丝袜三组，均为 0–100%，眼罩独立跟随头部且不参与透明度调整。设置由宿主保存，停用时恢复原模型。
 
 通过原生绑定姿势校正独立显示模型，保留世界动画及次级骨骼映射，并为贴身衣料、裙摆和袖料处理接触与有界惯性。按受控角色身份隐藏下场角色，不修改服务器数据。各造型分别维护骨骼、网格、UV 与肤色参考资料。
 
@@ -532,10 +560,11 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 试用奇波提供本地奇波、因子、属性、皮肤、预设、编队与骑乘。奇波家园用于资料导出和放生：先扫描并筛选，
 确认名单后分批执行，仅将回执与仓库核对均确认移除的奇波计入成功，失败不会抹去此前成功结果。
 
-家园自动化可独立开启浇水、收获、补种、牧场与奖励，或执行一次农田操作、领取家园奖励。
-勾选“领奖时不弹窗”后，插件领取后的 6 秒内不弹出家园奖励窗口，奖励照常入包；采集建筑改为逐栋领取，货币快满上限的留给手动领取。石磨与工坊的领取不受此开关影响；客户端缺少逐栋领取所需的方法时，改回一次全部领取，弹窗同样不显示。
+家园自动化可独立开启浇水、收获、补种、牧场与奖励，或执行一次农田操作、领取家园奖励。自动收获与自动收取牧场各按 60 秒一轮批量处理，每轮上限分别为 24 个收获请求和 16 个牧场请求；牧场首次自动波次比农田错开 5 秒。收获额度独立于浇水与补种，后者的自动检查每 tick 最多 2 次、不受一分钟周期影响；手动“浇水、收获并补种”本次最多发送 24 次收获和 24 次养护。若一轮打满上限且还有待收项，余量在 250 ms 短重试窗口到期后，由下一次定时工作检查继续（周期约 400 ms），清空后才进入 60 秒冷却；待收项全部处理完的当轮、包括没有成熟作物的一轮，才等到下一分钟。手动“领取家园奖励”仍立即执行，并顺延下一轮自动收取的时间；关闭再开启自动收获或牧场会保留当前冷却，防止反复开关额外触发波次。
+勾选“领奖时不弹窗（含经验提示）”后，插件领取后的 6 秒内不弹出家园奖励窗口，也不显示自动收获触发的同等级家园经验飘字；物品与家园经验照常结算入账。若这 6 秒内发生家园升级，升级展示页仍按游戏原流程显示。经验过滤从展示数据入队处拦截，不修改等级、经验条或服务端回包；界面分别统计拦截的奖励窗口与经验提示次数。采集建筑改为逐栋领取，货币快满上限的留给手动领取。石磨与工坊的领取不受此开关影响；客户端缺少逐栋领取所需的方法时，改回一次全部领取，弹窗同样不显示。
 石磨页读取石磨自己的配方，同品质作物做出同品质产物；可按每种作物的目标份数或黑白名单逐单下单，
 设置每种作物保留数量，整台石磨做完后一次领取，并列出背包中的家园物品及其 ID。
+石磨、孵蛋、烹饪与商品制作的检查间隔是兜底频率，不是持续轮询的周期：已有队列运行时，插件按游戏的预计完成时间、下单回执的确认等待或领取请求的重试时间来安排下一次检查；同时运行多项任务时只看最早发生的那一项。等待下单回执或仍有材料可立即下单时仍保持设定的短间隔；没有已知任务时才使用 60 秒的空闲复查，且不会比用户设的间隔更频繁。关闭自动领取时，运行中的队列仍按其预计完成时间安排下一次下单检查，只跳过领取及其重试时间；既没有已知运行任务也没有可立即处理的事项时按 60 秒空闲复查。石磨的作物监视模式仍保留用户设定的间隔，以便新收获的作物尽早补单。
 孵蛋时缺少孵化用星结卡的蛋会跳过，并在开始按钮旁显示跳过的数量；孵蛋继续运行并领取孵出的奇波，补卡后下次检查自动放入。
 石磨与工坊页可勾选“重新上线后继续正在运行的任务”（默认开启）：关游戏时仍在运行的任务连同剩余目标一起保存，
 下次上线自动接续，已下的订单不会重复；重新登录期间家园尚未加载时等待而不是停止。
@@ -649,11 +678,28 @@ BOSS 按 `EEntityType.KiBoBoss` 判定，变体读取 `MonsterData.SpecialTypePa
 
 保存项：两个开关。
 
+## 装备助手（Equip Helper）
+
+饰品和灵子各一页，每页有「锁定规则」和「熔炼规则」（灵子为「分解规则」）。饰品可按稀有度、部位、套装、品阶、物品和同调分区间筛选，
+灵子按稀有度和物品筛选，不选任何条件即命中全部；列表默认全部勾选，可逐件取消，两种规则的勾选互不影响。
+锁定规则页按勾选逐件锁定，解锁和熔炼、分解一样要点两次：第一次只显示件数，再点「确认」才发出请求。
+锁定规则命中的物品不会被熔炼规则选中，因此锁定规则没有条件时什么都不会熔炼，页面会提示先缩小锁定规则。
+列表最多显示 500 行；超出时熔炼和分解只处理显示出来的这 500 行，锁定和解锁仍覆盖全部命中。
+
+已装备、已锁定和读不到表数据的物品永不熔炼。已强化、已升星、金色稀有度和传奇品阶的饰品默认受保护，可在设置中逐项关闭，
+确认按钮旁会列出已关闭的保护。灵子只分解游戏分解界面允许的：1 级且未喂过经验、初始星级、非 SSR、表中有分解产物。
+
+请求经游戏自身的 `AccessoryManager` 与 `SoulEssenceManager` 发出，同一时间只有一个请求在途；每件物品在发出前按当前数据和当前规则重新检查。
+锁定以服务器回执成功为准，熔炼与分解要等物品离开背包才计为完成；服务器已回应但物品仍在背包时停止且不重发。
+服务器提示请求过于频繁时加长间隔重试同一批，最多三次，重发前同样逐件重新检查。读取持续失败超过回执超时会结束本次操作。
+停止、结束或账号切换后会重新读取背包，重新读完前不能发起新操作；停止时若还有请求在途，等回执超时后再读。每批熔炼或分解成功后游戏会弹出一次奖励窗口。
+
+保存项：四组规则、四个饰品保护开关、锁定间隔（默认 0.8 秒）、熔炼与分解间隔（默认 1.5 秒）、回执超时（默认 12 秒）和每次熔炼与分解件数（默认 100，最多 500）。
+
 ## 旧插件限制
 
 新宿主拒绝所有版本的 `cabbird.dorm-outfit`（源码保留在 `plugins/DormOutfit/`，以 `ARCHIVED.md` 标记归档）和
 `cabbird.appearance-tools`（源码已删除），不再构建或发布这两个包。
-`cabbird.combat-tools` 最低为 1.2.0，`cabbird.damage-replay` 与
-`cabbird.special-dorm-outfit` 最低为 1.1.0。
+`cabbird.combat-tools` 与 `cabbird.special-dorm-outfit` 最低为 1.2.0，`cabbird.damage-replay` 最低为 1.1.0。
 限制由宿主同时检查包 manifest 和 DLL 描述符，包版本与 DLL 版本必须一致，适用于首次加载与热重载。
 修改 manifest 版本或插件目录名不会使旧 DLL 获准加载。

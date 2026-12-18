@@ -3,7 +3,7 @@
   "locale": "zh-TW",
   "messages": {
     "window.title": "特殊宿舍服裝",
-    "plugin.description": "小玉與米砂專屬宿舍造型、骨骼校正、衣物慣性與分部位不透明度",
+    "plugin.description": "外穿已擁有的專屬宿舍造型，小玉與米砂的特定造型支援衣物貼合與分部位不透明度",
     "action.apply": "套用／重建已選造型",
     "state.error": "錯誤：{0}",
     "global.title": "全局設定",
@@ -13,8 +13,7 @@
     "outfit.section": "{0} — {1}",
     "outfit.enabled": "是否應用",
     "outfit.skin": "本地膚色覆蓋",
-    "character.xiaoyu": "塗山小玉",
-    "character.misha": "米砂",
+    "character.id": "角色 {0}",
     "outfit.special": "專屬宿舍皮",
     "opacity.sleeves": "蕾絲袖子不透明度",
     "opacity.coat": "外衣與裝飾不透明度",
@@ -22,6 +21,7 @@
     "opacity.stockings": "絲襪不透明度",
     "troubleshooting.title": "疑難排解",
     "troubleshooting.help": "如發現建模有扭曲、異常等問題，請先停用對應造型，請於 Cabbird DC 群組聯繫 DC/@1yuz3._，並附上啟動器所在資料夾下的 Cabbird\\logs\\cabbird-runtime.jsonl",
-    "outfit.requires-owned": "請先在遊戲宿舍中確認擁有該造型"
+    "outfit.requires-owned": "請先在遊戲中解鎖該造型",
+    "outfit.open-dorm": "進入自己的宿舍以同步已解鎖造型"
   }
 }

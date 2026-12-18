@@ -19,26 +19,31 @@ struct LookSettings{bool enabled{},skinTone{true};std::array<float,4> opacity{10
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(LookSettings,enabled,skinTone,opacity)
 struct Settings{bool enabled{true},interfaceModels{true},inertiaEnabled{true};std::map<std::string,LookSettings> looks;};
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings,enabled,interfaceModels,inertiaEnabled,looks)
-struct Outfit{std::string key,characterKey,character,outfitKey,outfit;int hero{},unit{};std::vector<int> groups;};
+struct Outfit{std::string key;int hero{},unit{},item{};std::vector<int> groups;};
 struct ProfileJob {int unit{};std::filesystem::path garment,partition,skin;std::atomic<int> phase{};special_dorm::GarmentProfile garmentData;special_dorm::PartitionProfile partitionData;special_dorm::SkinProfile skinData;std::string error;};
 struct InterfaceSource {special_dorm::ManagedRef object;special_dorm::RetargetSpec spec;special_dorm::ManagedRef owner,visibility;};
 struct HeroRow{int hero{},worldUnit{},dormUnit{};};
+struct DormLook {
+ int hero{}, item{};
+ std::string key, character, name;
+ bool owned{};
+};
+struct DormCatalog {
+ std::vector<DormLook> looks;
+ bool synced{};
+};
 struct UiLabels {
- std::array<std::string,2> section;
  std::string enabled,tone;
  std::array<std::string,4> opacity;
 };
 struct UiEdits {
- bool enabled{},interfaceModels{},inertiaEnabled{};
+ Settings requested, activated;
  std::uint64_t revision{},applyRevision{};
- std::vector<LookSettings> looks;
- bool activateEnabled{},activateInterfaces{},activateInertia{};
- std::vector<LookSettings> activateLooks;
 };
 struct UiStatus {std::array<char,4096> error{},detail{};};
 struct Context{
  explicit Context(const CabbirdHostApiV1* host):text(host){}Localizer text;ConfigStore config;
- std::atomic<std::uint64_t> ownedOutfits{};
+ special_dorm::UiMailbox<DormCatalog> catalog;
  std::vector<Outfit> outfits;special_dorm::DisplayRetarget retarget;special_dorm::MeshPartitions partitions;special_dorm::OpacitySupport opacity;
  std::map<int,std::unique_ptr<special_dorm::SkinToneSupport>> skins;std::map<int,std::unique_ptr<ProfileJob>> profiles;native::Cache metadata;
  special_dorm::ManagedRef localPlayer;std::vector<InterfaceSource> interfaces;Clock::time_point nextInterfaceScan{};const CabbirdSchedulerServiceV1* scheduler{};
@@ -46,18 +51,20 @@ struct Context{
  CabbirdGenerationHandleV1 window{},cleanup{};std::atomic_bool running{},armed{},dirty{},rebuild{},appearanceDirty{};
  // settings / labels / expansion belong to Render; requested / applied belong to Game.
  Settings settings,requested,applied;
- std::vector<UiLabels> labels;std::vector<unsigned char> expanded;
+ std::map<std::string,UiLabels> labels;
+ std::set<std::string> expanded;
  std::array<std::string,2> globalTitles,troubleshootingTitles;
  std::string troubleshootingText;
  bool troubleshootingExpanded{};
  std::array<std::string,4> globalLabels;
  bool globalExpanded{true};
  special_dorm::UiMailbox<UiEdits> edits;
- UiEdits activation;
+ Settings activation;
  special_dorm::UiMailbox<UiStatus> status;
  std::uint64_t uiRevision{},uiApplyRevision{},processedRevision{},processedApplyRevision{};
- std::string error,detail;Clock::time_point next{};
+ std::string error,detail,ownershipLog;Clock::time_point next{};
 };
+void Log(Context& c, std::uint32_t level, const std::string& message);
 Object* Call(special_dorm::Runtime& r, Object* object, const char* method, const char* result,
              std::initializer_list<std::string_view> parameters = {}, std::initializer_list<void*> args = {}) {
     native::Require(object != nullptr, std::string(method) + " receiver is unavailable");
@@ -75,35 +82,88 @@ int Int(special_dorm::Runtime& r, Object* object, const char* getter) {
 }
 
 
-// Resolve each special model from the game's dorm item mapping, then ask the
-// synchronized inventory about that exact item, as the native pajama selector does. No asset presence
-// or saved plugin setting is evidence of ownership.
-std::vector<HeroRow> ReadSelected(special_dorm::Runtime& r,Context& c,const Settings& settings){
- auto* players=r.Invoke(r.Method(kWorld,"get_playerMgr","Azur.Gameplay.PlayerModule.PlayerManager",{},true));
- auto* mine=players?Call(r,players,"get_myPlayerData","Azur.Gameplay.PlayerModule.MyPlayerData"):nullptr;
- native::Require(mine,"Player data is not ready");
- auto* bag=r.Invoke(r.Method(kWorld,"get_BagMgr","Azur.Gameplay.PlayerModule.BagManager",{},true));
- if(!bag||!r.Read<bool>(bag,"isInit","System.Boolean")){c.ownedOutfits.store(0,std::memory_order_release);return {};}
- auto* store=r.Read<Object*>(mine,"heroData","Azur.Gameplay.PlayerModule.HeroStore");
- auto* all=Call(r,store,"GetAllHero","System.Collections.Generic.Dictionary<System.UInt64,Azur.Gameplay.PlayerModule.HeroData>");
- std::map<int,int> selected;std::uint64_t owned{};
- for(std::size_t i=0;i<c.outfits.size();++i){const auto& outfit=c.outfits[i];auto* scene=Row(r,"TDHomeDormScene",outfit.hero);if(!scene)continue;
-  auto* spawners=Call(r,scene,"get_PajamasItemId2SpawnerIdDic","System.Collections.ObjectModel.ReadOnlyDictionary<System.Int32,System.Int32>");
-  for(auto* key:r.Keys(spawners,64)){auto item=r.Value<std::int32_t>(key);if(item<=0)continue;
-   auto spawner=r.Value<std::int32_t>(Call(r,spawners,"get_Item","System.Int32",{"System.Int32"},{&item}));
-   if(Int(r,Row(r,"TDWorldSpawner",spawner),"get_resourceId")!=outfit.unit)continue;
-   if(r.Value<std::int32_t>(Call(r,bag,"getItemNumByItemId","System.Int32",{"System.Int32"},{&item}))<=0)continue;
-   owned|=std::uint64_t{1}<<i;
-   auto look=settings.looks.find(outfit.key);
-   if(settings.enabled&&look!=settings.looks.end()&&look->second.enabled)selected[outfit.hero]=outfit.unit;
-   break;
-  }
- }
- c.ownedOutfits.store(owned,std::memory_order_release);
- std::vector<HeroRow> rows;
- for(auto* hero:r.Items(Call(r,all,"get_Values","@ref"),256)){int id=r.Read<int>(hero,"configId","System.Int32");auto target=selected.find(id);if(target==selected.end())continue;
-  auto clothing=r.Read<int>(hero,"clothingId","System.Int32");auto* data=r.Invoke(r.Method(std::string(kTable)+"TDHeroClothingTable","GetHeroClothingData",std::string(kTable)+"TDHeroClothing",{"System.Int32"},true),nullptr,{&clothing});int unit=Int(r,data,"get_unitId");if(unit>0&&unit!=target->second)rows.push_back({id,unit,target->second});
- }return rows;
+std::vector<HeroRow> ReadSelected(special_dorm::Runtime& r,Context& c,const Settings& settings) {
+    auto* players = r.Invoke(r.Method(kWorld, "get_playerMgr", "Azur.Gameplay.PlayerModule.PlayerManager", {}, true));
+    auto* mine = players ? Call(r, players, "get_myPlayerData", "Azur.Gameplay.PlayerModule.MyPlayerData") : nullptr;
+    native::Require(mine, "Player data is not ready");
+    const auto playerId = r.Value<std::uint32_t>(Call(r, players, "get_myPlayerId", "System.UInt32"));
+    native::Require(playerId, "Local player identity is not ready");
+    auto* heroStore = r.Read<Object*>(mine, "heroData", "Azur.Gameplay.PlayerModule.HeroStore");
+    auto* heroes = Call(r, heroStore, "GetAllHero",
+        "System.Collections.Generic.Dictionary<System.UInt64,Azur.Gameplay.PlayerModule.HeroData>");
+    auto* heroManager = r.Invoke(r.Method(kWorld, "get_heroMgr", "Azur.Gameplay.PlayerModule.HeroManager", {}, true));
+    auto* dorm = r.Invoke(r.Method(kWorld, "get_HomeDormMgr", "Gameplay.Modules.HomeDorm.HomeDormManager", {}, true));
+    auto* dormStore = dorm ? Call(r, dorm, "GetHomeDormStore", "Lens.Gameplay.UI.Home.HomeDormStore") : nullptr;
+    auto* ownership = dormStore ? Call(r, dormStore, "get_homeDormHeroBackGroundData",
+        "Lens.Gameplay.UI.Home.HomeDormHeroBackGroundData") : nullptr;
+    const bool synced = ownership && r.Value<bool>(Call(r, ownership, "get_isHasInit", "System.Boolean"));
+    const auto* getOwner = r.Method("Lens.Gameplay.UI.Util.DataUtil", "GetUuid2PlayerId",
+        "System.Int64", {"System.UInt64"}, true);
+
+    std::vector<HeroRow> selected;
+    std::vector<DormLook> catalog;
+    std::set<int> seenHeroes;
+    for (auto* hero : r.Items(Call(r, heroes, "get_Values", "@ref"), 256)) {
+        auto guid = r.Read<std::uint64_t>(hero, "guid", "System.UInt64");
+        // The game's local roster uses the owner encoded in the hero GUID.
+        if (r.Value<std::int64_t>(r.Invoke(getOwner, nullptr, {&guid})) != playerId) continue;
+        auto heroId = r.Read<int>(hero, "configId", "System.Int32");
+        if (!seenHeroes.insert(heroId).second) continue;
+        auto* scene = Row(r, "TDHomeDormScene", heroId);
+        if (!scene) continue;
+        auto* spawners = Call(r, scene, "get_PajamasItemId2SpawnerIdDic",
+            "System.Collections.ObjectModel.ReadOnlyDictionary<System.Int32,System.Int32>");
+        const auto items = r.Keys(spawners, 64);
+        const auto defaultUnit = Int(r, Row(r, "TDWorldSpawner",
+            Int(r, scene, "get_heroDefaultPajamaSpawnerId")), "get_resourceId");
+        if (!defaultUnit) continue;
+        auto character = heroManager ? r.View().ReadString(Call(r, heroManager, "GetHeroNameWithDefault", "System.String",
+            {"System.UInt64", "System.Int32"}, {&guid, &heroId})).value_or("") : std::string{};
+        int selectedUnit{};
+        for (auto* key : items) {
+            auto item = r.Value<int>(key);
+            // The native ownership API admits item zero as the ordinary look.
+            if (item <= 0) continue;
+            const auto spawner = r.Value<int>(Call(r, spawners, "get_Item", "System.Int32",
+                {"System.Int32"}, {&item}));
+            const auto unit = Int(r, Row(r, "TDWorldSpawner", spawner), "get_resourceId");
+            if (unit <= 0 || unit == defaultUnit) continue;
+            auto itemId = static_cast<std::uint32_t>(item);
+            // The dorm style page uses the exact item in the HomeSync ownership set.
+            const bool owned = synced && r.Value<bool>(Call(r, ownership, "GetIsHasSceneItem",
+                "System.Boolean", {"System.UInt32"}, {&itemId}));
+            const auto tuned = std::find_if(c.outfits.begin(), c.outfits.end(), [&](const Outfit& outfit) {
+                return outfit.hero == heroId && outfit.unit == unit && outfit.item == item;
+            });
+            auto settingKey = tuned == c.outfits.end()
+                ? "dorm-" + std::to_string(heroId) + "-" + std::to_string(item) : tuned->key;
+            const auto look = settings.looks.find(settingKey);
+            if (settings.enabled && owned && look != settings.looks.end() && look->second.enabled && !selectedUnit) {
+                selectedUnit = unit;
+            }
+            auto name = r.View().ReadString(Call(r, scene, "GetDormSceneNameByItemId", "System.String",
+                {"System.UInt32"}, {&itemId})).value_or("");
+            catalog.push_back({heroId, item, std::move(settingKey), character, std::move(name), owned});
+        }
+        if (!selectedUnit) continue;
+        auto clothing = r.Read<int>(hero, "clothingId", "System.Int32");
+        auto* data = r.Invoke(r.Method(std::string(kTable) + "TDHeroClothingTable", "GetHeroClothingData",
+            std::string(kTable) + "TDHeroClothing", {"System.Int32"}, true), nullptr, {&clothing});
+        const auto worldUnit = Int(r, data, "get_unitId");
+        if (worldUnit > 0 && worldUnit != selectedUnit) selected.push_back({heroId, worldUnit, selectedUnit});
+    }
+    std::sort(catalog.begin(), catalog.end(), [](const DormLook& a, const DormLook& b) { return a.key < b.key; });
+    std::string evidence = synced ? "Dorm ownership synchronized" : "Dorm ownership awaiting synchronization";
+    for (const auto& look : catalog) {
+        evidence += " " + std::to_string(look.item) + (synced ? (look.owned ? "=owned" : "=locked") : "=pending");
+    }
+    if (c.ownershipLog != evidence) {
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, evidence);
+        c.ownershipLog = std::move(evidence);
+    }
+    c.catalog.Write() = {std::move(catalog), synced};
+    c.catalog.Publish();
+    return selected;
 }
 std::string UnitPath(special_dorm::Runtime& r,int unit,bool preview) {
     auto* row=Row(r,"TDUnit",unit);
@@ -170,7 +230,9 @@ std::vector<special_dorm::RetargetSpec> FindSources(special_dorm::Runtime& r,Con
         const auto now=Clock::now();
         if(now<c.nextInterfaceScan){
             for(auto& cached:c.interfaces){auto spec=cached.spec;spec.source=cached.object.Get(r);
-                if(!special_dorm::Alive(r,spec.source)||owned.contains(spec.source)||!selected.contains(spec.hero))continue;
+                const auto current=selected.find(spec.hero);
+                if(current==selected.end()||current->second->dormUnit!=spec.unit||
+                   !special_dorm::Alive(r,spec.source)||owned.contains(spec.source))continue;
                 if(cached.visibility&&!r.Value<bool>(Call(r,cached.visibility.Get(r),"get_bShow","System.Boolean")))continue;
                 if(cached.owner){auto* owner=cached.owner.Get(r);if(!special_dorm::Alive(r,owner)||!r.Value<bool>(Call(r,owner,"get_activeInHierarchy","System.Boolean")))continue;}
                 auto* go=Call(r,spec.source,"get_gameObject","UnityEngine.GameObject");
@@ -254,13 +316,11 @@ void Snapshot(Context& c){std::string detail=c.retarget.error;if(!c.partitions.e
 void ConsumeEdits(Context& c){
  if(!c.edits.Receive())return;
  const auto& edit=c.edits.Read();
- c.requested.enabled=edit.enabled;c.requested.interfaceModels=edit.interfaceModels;c.requested.inertiaEnabled=edit.inertiaEnabled;
- for(std::size_t i=0;i<c.outfits.size();++i)c.requested.looks.at(c.outfits[i].key)=edit.looks[i];
+ c.requested=edit.requested;
  if(edit.revision!=c.processedRevision){c.config.Queue(Json(c.requested));c.processedRevision=edit.revision;}
  if(edit.applyRevision!=c.processedApplyRevision){
   c.processedApplyRevision=edit.applyRevision;
-  c.applied.enabled=edit.activateEnabled;c.applied.interfaceModels=edit.activateInterfaces;c.applied.inertiaEnabled=edit.activateInertia;
-  for(std::size_t i=0;i<c.outfits.size();++i)c.applied.looks[c.outfits[i].key]=edit.activateLooks[i];
+  c.applied=edit.activated;
   for(auto& [unit,job]:c.profiles)if(job->phase.load(std::memory_order_acquire)==3){job->error.clear();job->phase.store(0,std::memory_order_release);}
   c.armed.store(true);c.rebuild.store(true);c.dirty.store(true);
  }
@@ -285,13 +345,13 @@ void CABBIRD_CALL LoadOutfitRules(void* raw,CabbirdGenerationHandleV1)noexcept{
   job.skinData=special_dorm::SkinProfile::Parse(read(job.skin));job.phase.store(2,std::memory_order_release);
  }catch(const std::exception& e){job.error=e.what();job.phase.store(3,std::memory_order_release);}catch(...){job.error="Outfit rules could not be loaded";job.phase.store(3,std::memory_order_release);}
 }
-bool EnsureProfiles(Context& c){bool ready=true;if(!c.applied.enabled)return true;
- const auto owned=c.ownedOutfits.load(std::memory_order_acquire);
- for(std::size_t i=0;i<c.outfits.size();++i){if(!(owned&(std::uint64_t{1}<<i)))continue;const auto& outfit=c.outfits[i];auto look=c.applied.looks.find(outfit.key);if(look==c.applied.looks.end()||!look->second.enabled)continue;auto& job=*c.profiles.at(outfit.unit);int phase=job.phase.load(std::memory_order_acquire);
+bool EnsureProfiles(Context& c,const std::vector<HeroRow>& rows){bool ready=true;
+ for(const auto& row:rows){auto profile=c.profiles.find(row.dormUnit);if(profile==c.profiles.end())continue;
+  const auto unit=row.dormUnit;auto& job=*profile->second;int phase=job.phase.load(std::memory_order_acquire);
   if(phase==0){job.phase.store(1,std::memory_order_release);CabbirdGenerationHandleV1 task{};auto status=c.scheduler->schedule(c.scheduler->user,0,LoadOutfitRules,&job,&task);if(!Succeeded(status)||!task.id){job.phase.store(0,std::memory_order_release);Fail(c,"Could not schedule outfit rule loading");}ready=false;}
   else if(phase==1)ready=false;
   else if(phase==3){Fail(c,job.error);ready=false;}
-  else if(phase==2){c.retarget.garmentProfiles[outfit.unit]=std::move(job.garmentData);c.partitions.profiles[outfit.unit]=std::move(job.partitionData);auto skin=std::make_unique<special_dorm::SkinToneSupport>();skin->profile=std::move(job.skinData);c.skins[outfit.unit]=std::move(skin);job.phase.store(4,std::memory_order_release);}
+  else if(phase==2){c.retarget.garmentProfiles[unit]=std::move(job.garmentData);c.partitions.profiles[unit]=std::move(job.partitionData);auto skin=std::make_unique<special_dorm::SkinToneSupport>();skin->profile=std::move(job.skinData);c.skins[unit]=std::move(skin);job.phase.store(4,std::memory_order_release);}
  }
  return ready;
 }
@@ -307,7 +367,8 @@ CabbirdStatusV1 CABBIRD_CALL AppearanceWork(void* raw,const CabbirdIl2CppApiV2* 
 CabbirdStatusV1 CABBIRD_CALL Work(void* raw,const CabbirdIl2CppApiV2* api)noexcept{
  auto& c=*static_cast<Context*>(raw);
  const auto clearUnverified=[&]{
-  c.ownedOutfits.store(0,std::memory_order_release);
+  c.catalog.Write() = {};
+  c.catalog.Publish();
   if(!api)return;
   try{special_dorm::Runtime r(*api,&c.metadata,c.il2cpp);special_dorm::CleanupBatch cleanup;
    cleanup.Step([&]{ClearAppearance(c,r);});cleanup.Step([&]{c.retarget.Clear(r);});cleanup.Finish();
@@ -317,7 +378,7 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw,const CabbirdIl2CppApiV2* api)noexce
   native::Require(api,"Game runtime unavailable");special_dorm::Runtime r(*api,&c.metadata,c.il2cpp);const auto& settings=c.applied;
   if(c.rebuild.exchange(false)){special_dorm::CleanupBatch cleanup;cleanup.Step([&]{ClearAppearance(c,r);});cleanup.Step([&]{c.retarget.Clear(r);});cleanup.Finish();c.interfaces.clear();c.nextInterfaceScan={};}
   auto rows=ReadSelected(r,c,settings);if(!c.armed.load()){if(!c.error.empty()){c.error.clear();PublishStatus(c);}return Ok();}
-  if(!EnsureProfiles(c)){special_dorm::CleanupBatch cleanup;cleanup.Step([&]{ClearAppearance(c,r);});cleanup.Step([&]{c.retarget.Clear(r);});cleanup.Finish();return Ok();}
+  if(!EnsureProfiles(c,rows)){special_dorm::CleanupBatch cleanup;cleanup.Step([&]{ClearAppearance(c,r);});cleanup.Step([&]{c.retarget.Clear(r);});cleanup.Finish();return Ok();}
   auto wanted=FindSources(r,c,settings,rows,c.retarget.OwnedAvatars(r));c.retarget.inertiaEnabled=settings.inertiaEnabled;c.retarget.Reconcile(r,wanted);c.retarget.Tick(r);
   ApplyAppearance(c,r,settings);if(!settings.enabled)DropInactiveProfiles(c);if(!c.error.empty()){c.error.clear();PublishStatus(c);}Snapshot(c);return Ok();
  }catch(const std::exception& ex){clearUnverified();Fail(c,ex.what());return Status(CABBIRD_STATUS_V1_UNAVAILABLE);}
@@ -332,6 +393,17 @@ void CABBIRD_CALL Update(void* raw,double)noexcept{auto& c=*static_cast<Context*
 bool Section(const CabbirdUiServiceV1* ui,const std::array<std::string,2>& titles,bool open){
  if(ui->button(ui->user,cabbird::sdk::StringView(titles[open?1:0]),-1,0))open=!open;
  return open;
+}
+std::array<std::string,2> SectionTitles(const std::string& label,const std::string& id) {
+ return {label+"  +###"+id,label+"  -###"+id};
+}
+std::string_view OutfitNameWithoutCharacter(std::string_view character, std::string_view name) {
+ if (character.empty() || !name.starts_with(character)) return name;
+ const auto suffix = name.substr(character.size());
+ for (const std::string_view separator : {"\u00b7", "\u30fb"}) {
+  if (suffix.starts_with(separator) && suffix.size() > separator.size()) return suffix.substr(separator.size());
+ }
+ return name;
 }
 void CABBIRD_CALL Draw(void* raw,const CabbirdUiServiceV1* ui)noexcept{auto& c=*static_cast<Context*>(raw);try{
  constexpr auto required=offsetof(CabbirdUiServiceV1,slider_float)+sizeof(ui->slider_float);
@@ -354,50 +426,67 @@ void CABBIRD_CALL Draw(void* raw,const CabbirdUiServiceV1* ui)noexcept{auto& c=*
   if(ui->checkbox(ui->user,StringView(c.globalLabels[2]),&interfaces)){settings.interfaceModels=interfaces!=0;changed=true;}
   if(ui->checkbox(ui->user,StringView(c.globalLabels[3]),&inertia)){settings.inertiaEnabled=inertia!=0;changed=true;}
  }
- const auto owned=c.ownedOutfits.load(std::memory_order_acquire);
- for(std::size_t i=0;i<c.outfits.size();++i){const auto& outfit=c.outfits[i];const auto& labels=c.labels[i];
-  c.expanded[i]=Section(ui,labels.section,c.expanded[i]!=0)?1:0;
-  if(!c.expanded[i])continue;
-  auto& selected=settings.looks.at(outfit.key);
-  if(!(owned&(std::uint64_t{1}<<i))){
-   ui->text(ui->user,StringView(c.text.Text("outfit.requires-owned","Verify ownership of this outfit in the in-game dorm first")));continue;
+ c.catalog.Receive();
+ const auto& snapshot=c.catalog.Read();
+ const auto& catalog=snapshot.looks;
+ if(!snapshot.synced)ui->text(ui->user,StringView(c.text.Text("outfit.open-dorm","Enter your dorm to sync unlocked outfits")));
+ for(const auto& look:catalog){
+  const auto tuned=c.labels.find(look.key);
+  const auto heroId=std::to_string(look.hero);
+  const std::string_view heroArgs[]{heroId};
+  const auto character=look.character.empty()?c.text.Format("character.id","Hero {0}",heroArgs):look.character;
+  const auto name=look.name.empty()?c.text.Text("outfit.special","Special dorm outfit"):look.name;
+  const std::string_view titleArgs[]{character,OutfitNameWithoutCharacter(look.character,name)};
+  const auto titles=SectionTitles(c.text.Format("outfit.section","{0} - {1}",titleArgs),"outfit-"+look.key);
+  if(!Section(ui,titles,c.expanded.contains(look.key))){c.expanded.erase(look.key);continue;}
+  c.expanded.insert(look.key);
+  if(!look.owned){
+   if(snapshot.synced)ui->text(ui->user,StringView(c.text.Text("outfit.requires-owned","Unlock this outfit in the game first")));
+   continue;
   }
+  auto& selected=settings.looks[look.key];
   int enabled=selected.enabled;
-  if(ui->checkbox(ui->user,StringView(labels.enabled),&enabled)){selected.enabled=enabled!=0;changed=true;}
-  for(int group:outfit.groups){float value=selected.opacity[group];if(ui->slider_float(ui->user,StringView(labels.opacity[group]),&value,0,100)){selected.opacity[group]=std::clamp(value,0.f,100.f);changed=true;}}
-  int tone=selected.skinTone;if(ui->checkbox(ui->user,StringView(labels.tone),&tone)){selected.skinTone=tone!=0;changed=true;}
+  const auto enabledLabel=tuned!=c.labels.end()?tuned->second.enabled:
+      c.text.Text("outfit.enabled","Apply this outfit")+"###enabled-"+look.key;
+  if(ui->checkbox(ui->user,StringView(enabledLabel),&enabled)){
+   selected.enabled=enabled!=0;changed=true;
+   if(selected.enabled)for(const auto& other:catalog)if(other.hero==look.hero&&other.key!=look.key){
+    if(auto found=settings.looks.find(other.key);found!=settings.looks.end())found->second.enabled=false;
+   }
+  }
+  if(tuned==c.labels.end())continue;
+  for(int group=0;group<4;++group)if(!tuned->second.opacity[group].empty()){
+   float value=selected.opacity[group];
+   if(ui->slider_float(ui->user,StringView(tuned->second.opacity[group]),&value,0,100)){
+    selected.opacity[group]=std::clamp(value,0.f,100.f);changed=true;
+   }
+  }
+  int tone=selected.skinTone;
+  if(ui->checkbox(ui->user,StringView(tuned->second.tone),&tone)){selected.skinTone=tone!=0;changed=true;}
  }
  if(changed||apply){
   if(changed)++c.uiRevision;
-  if(apply){++c.uiApplyRevision;c.activation.enabled=settings.enabled;c.activation.interfaceModels=settings.interfaceModels;c.activation.inertiaEnabled=settings.inertiaEnabled;
-   for(std::size_t i=0;i<c.outfits.size();++i)c.activation.looks[i]=settings.looks.at(c.outfits[i].key);
-  }
-  auto& edit=c.edits.Write();edit.enabled=settings.enabled;edit.interfaceModels=settings.interfaceModels;edit.inertiaEnabled=settings.inertiaEnabled;
+  if(apply){++c.uiApplyRevision;c.activation=settings;}
+  auto& edit=c.edits.Write();edit.requested=settings;edit.activated=c.activation;
   edit.revision=c.uiRevision;edit.applyRevision=c.uiApplyRevision;
-  edit.activateEnabled=c.activation.enabled;edit.activateInterfaces=c.activation.interfaceModels;edit.activateInertia=c.activation.inertiaEnabled;
-  std::copy(c.activation.looks.begin(),c.activation.looks.end(),edit.activateLooks.begin());
-  for(std::size_t i=0;i<c.outfits.size();++i)edit.looks[i]=settings.looks.at(c.outfits[i].key);
   c.edits.Publish();
  }
  }catch(...){}
 }
 void PrepareUi(Context& c){
- auto titles=[](const std::string& label,const std::string& id){return std::array<std::string,2>{label+"  \xE2\x96\xB8###"+id,label+"  \xE2\x96\xBE###"+id};};
- c.globalTitles=titles(c.text.Text("global.title","Global settings"),"special-global");
- c.troubleshootingTitles=titles(c.text.Text("troubleshooting.title","Troubleshooting"),"special-troubleshooting");
+ c.globalTitles=SectionTitles(c.text.Text("global.title","Global settings"),"special-global");
+ c.troubleshootingTitles=SectionTitles(c.text.Text("troubleshooting.title","Troubleshooting"),"special-troubleshooting");
  c.troubleshootingText=c.text.Text("troubleshooting.help","If models appear distorted or abnormal, disable the affected outfit and contact DC/@1yuz3._ in the Cabbird Discord server and attach Cabbird\\logs\\cabbird-runtime.jsonl from the launcher directory.");
  c.globalLabels={c.text.Text("action.apply","Apply / rebuild selected outfits"),c.text.Text("global.enabled","Enable special dorm outfits"),c.text.Text("global.interfaces","Include character UI / PV models"),c.text.Text("global.inertia","Garment inertia and external motion")};
  const char* keys[]{"opacity.sleeves","opacity.coat","opacity.underwear","opacity.stockings"};
  const char* labels[]{"Lace sleeves opacity","Outer outfit and decorations opacity","Underwear opacity","Stockings opacity"};
- for(const auto& outfit:c.outfits){UiLabels ui;auto character=c.text.Text(outfit.characterKey,outfit.character),look=c.text.Text(outfit.outfitKey,outfit.outfit);std::string_view args[]{character,look};ui.section=titles(c.text.Format("outfit.section","{0} - {1}",args),"outfit-"+outfit.key);
+ for(const auto& outfit:c.outfits){UiLabels ui;
   ui.enabled=c.text.Text("outfit.enabled","Apply this outfit")+"###enabled-"+outfit.key;
   ui.tone=c.text.Text("outfit.skin","Local skin tone override")+"###skin-"+outfit.key;
   for(int group:outfit.groups)ui.opacity[group]=c.text.Text(keys[group],labels[group])+"###opacity-"+outfit.key+"-"+std::to_string(group);
-  c.labels.push_back(std::move(ui));
+  c.labels.emplace(outfit.key,std::move(ui));
  }
- c.expanded.resize(c.outfits.size());c.requested=c.settings;
- c.activation.looks.resize(c.outfits.size());
- c.edits.Initialize([&](UiEdits& edit){edit.looks.resize(c.outfits.size());edit.activateLooks.resize(c.outfits.size());});
+ c.requested=c.settings;
 }
 CabbirdStatusV1 CABBIRD_CALL CleanupRuntime(void* raw,const CabbirdIl2CppApiV2* api)noexcept{auto& c=*static_cast<Context*>(raw);try{native::Require(api,"Cleanup runtime unavailable");special_dorm::Runtime r(*api,&c.metadata,c.il2cpp);special_dorm::CleanupBatch cleanup;cleanup.Step([&]{ClearAppearance(c,r);});cleanup.Step([&]{c.retarget.Shutdown(r);});cleanup.Finish();return Ok();}catch(...){return Status(CABBIRD_STATUS_V1_FAILED);}}
 CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw)noexcept{auto& c=*static_cast<Context*>(raw);bool skins=false;for(const auto& [id,skin]:c.skins)skins|=skin->Count()!=0;if(!c.retarget.RequiresCleanup()&&!c.partitions.Count()&&!c.opacity.Count()&&!skins)return Ok();return c.il2cpp->with_runtime_v2(c.il2cpp->user,CleanupRuntime,&c);}
@@ -412,7 +501,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host,void** output)noe
  };c->retarget.beforeRelease=[context](special_dorm::Runtime& r){ClearAppearance(*context,r);};c->retarget.log=logger;c->partitions.log=logger;c->retarget.afterPose=[context](special_dorm::Runtime& r){for(auto& [id,skin]:context->skins)skin->Refresh(r);context->partitions.AfterPose(r);Snapshot(*context);};
  std::size_t size{};auto status=c->core->plugin_directory(c->core->user,nullptr,&size);if(!Succeeded(status)&&status.code!=CABBIRD_STATUS_V1_BUFFER_TOO_SMALL)return status;std::string directory(size,'\0');status=c->core->plugin_directory(c->core->user,directory.data(),&size);if(!Succeeded(status))return status;while(!directory.empty()&&directory.back()=='\0')directory.pop_back();auto assets=std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(directory.data()),directory.size()))/"assets";
  auto read=[&](const std::string& file){std::ifstream input(assets/file);native::Require(bool(input),"Outfit data unavailable: "+file);return Json::parse(input);};auto roster=read("outfits.json");std::set<int> heroes,units;native::Require(!roster.at("outfits").empty()&&roster.at("outfits").size()<=64,"Invalid special outfit count");
- for(const auto& row:roster.at("outfits")){Outfit outfit{row.at("key"),row.at("characterKey"),row.at("character"),row.at("outfitKey"),row.at("outfit"),row.at("hero"),row.at("unit"),row.at("groups").get<std::vector<int>>()};native::Require(heroes.insert(outfit.hero).second&&units.insert(outfit.unit).second,"Duplicate special outfit entry");for(int group:outfit.groups)native::Require(group>=0&&group<4,"Invalid outfit opacity group");
+ for(const auto& row:roster.at("outfits")){Outfit outfit{row.at("key"),row.at("hero"),row.at("unit"),row.at("item"),row.at("groups").get<std::vector<int>>()};native::Require(heroes.insert(outfit.hero).second&&units.insert(outfit.unit).second,"Duplicate special outfit entry");for(int group:outfit.groups)native::Require(group>=0&&group<4,"Invalid outfit opacity group");
   auto job=std::make_unique<ProfileJob>();job->unit=outfit.unit;job->garment=assets/row.at("garment").get<std::string>();job->partition=assets/row.at("partition").get<std::string>();job->skin=assets/row.at("skin").get<std::string>();c->profiles.emplace(outfit.unit,std::move(job));
   c->opacity.rendererGroups[outfit.unit]=row.at("opacityGroups").get<std::map<std::string,int>>();c->outfits.push_back(std::move(outfit));
  }
@@ -427,4 +516,4 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw)noexcept{try{auto& c=*static_cast<C
 CabbirdStatusV1 CABBIRD_CALL Stop(void* raw,std::uint32_t)noexcept{try{auto& c=*static_cast<Context*>(raw);c.running.store(false);if(c.uiRevision!=c.processedRevision&&!c.config.Queue(Json(c.settings)))return Status(CABBIRD_STATUS_V1_FAILED);bool saved=c.config.Stop();if(c.retarget.Count()||!saved)return Status(CABBIRD_STATUS_V1_FAILED);if(c.cleanup.id){auto status=c.lifecycle->unregister_stop_cleanup(c.lifecycle->user,c.cleanup);if(!Succeeded(status)&&status.code!=CABBIRD_STATUS_V1_NOT_FOUND)return status;c.cleanup={};}if(c.window.id){auto status=c.windows->release_window(c.windows->user,c.window);if(!Succeeded(status)&&status.code!=CABBIRD_STATUS_V1_NOT_FOUND)return status;c.window={};}return Ok();}catch(...){return Status(CABBIRD_STATUS_V1_FAILED);}}
 void CABBIRD_CALL Unload(void* raw)noexcept{try{delete static_cast<Context*>(raw);}catch(...){}}
 }
-CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPluginDescriptorV1* descriptor)noexcept{if(!descriptor||descriptor->struct_size<sizeof(*descriptor)||descriptor->api_major!=CABBIRD_PLUGIN_API_V1_MAJOR)return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);*descriptor={sizeof(*descriptor),CABBIRD_PLUGIN_API_V1_MAJOR,CABBIRD_PLUGIN_API_V1_MINOR,cabbird::sdk::StringView("cabbird.special-dorm-outfit"),cabbird::sdk::StringView("Special Dorm Outfit"),cabbird::sdk::StringView("Lazarites"),cabbird::sdk::StringView("1.1.0"),Load,Start,Stop,Unload,Update,Draw};return Ok();}
+CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPluginDescriptorV1* descriptor)noexcept{if(!descriptor||descriptor->struct_size<sizeof(*descriptor)||descriptor->api_major!=CABBIRD_PLUGIN_API_V1_MAJOR)return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);*descriptor={sizeof(*descriptor),CABBIRD_PLUGIN_API_V1_MAJOR,CABBIRD_PLUGIN_API_V1_MINOR,cabbird::sdk::StringView("cabbird.special-dorm-outfit"),cabbird::sdk::StringView("Special Dorm Outfit"),cabbird::sdk::StringView("Lazarites"),cabbird::sdk::StringView("1.2.0"),Load,Start,Stop,Unload,Update,Draw};return Ok();}

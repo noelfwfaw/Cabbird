@@ -73,7 +73,6 @@ class Panel final {
     static constexpr std::size_t kLogLines = 60;
     static constexpr std::size_t kMaximumEntries = 256;
     static constexpr std::int64_t kMaximumItem = 99999999, kMaximumUnits = 100000, kMaximumReserve = 100000;
-    static constexpr int kLongestSleep = 600;  // seconds; a run re-checks the mill at least this often
     struct Range2 { float low, high; };
     static constexpr Range2 kInterval{1.f, 30.f}, kConfirmWait{2.f, 30.f};
 
@@ -354,11 +353,14 @@ private:
         }
         seenMill_ = true;
         waitingMill_ = false;
-        // Nothing to order until the mill finishes: sleep until then (output is collected in one go).
-        // A watching list run keeps its interval instead, so newly harvested crops are ordered soon.
+        // A full mill or an unfinished target sleeps until its next useful action: the queue's
+        // finish estimate, a finish-request retry, or the slow idle recheck. A watching list run
+        // keeps its interval so newly harvested crops are ordered soon.
         const bool watching = result.outcome == Outcome::Idle && run_.mode == 1 && run_.keepWatching;
-        if (const int sleep = std::min(result.sleepSeconds, kLongestSleep); sleep > 0 && !watching)
-            nextTick_ = std::max(nextTick_, Clock::now() + std::chrono::seconds(sleep) + 500ms);
+        if (!watching) {
+            const double pause = home_schedule::PauseSeconds(result.wake, run_.interval);
+            nextTick_ = Clock::now() + std::chrono::milliseconds(static_cast<long long>(pause * 1000.0 + 0.5));
+        }
         if (result.outcome != Outcome::Idle) return;
         int left = 0, done = 0;
         for (const auto& mill : local_.mills) {
@@ -621,7 +623,7 @@ private:
             s.reserve = static_cast<int>(std::min<std::uint32_t>(reserve, kMaximumReserve));
         Check(T("mill.option.collect", "Collect finished products"), s.autoCollect);
         if (s.mode == 1) Check(T("mill.option.watch", "Keep running for new harvests"), s.keepWatching);
-        Slider(T("mill.option.interval", "Check interval (s)"), s.interval, kInterval);
+        Slider(T("mill.option.interval", "Fallback check interval (s)"), s.interval, kInterval);
         Slider(T("mill.option.confirm", "Order confirm wait (s)"), s.confirmWait, kConfirmWait);
     }
     void DrawItems() {

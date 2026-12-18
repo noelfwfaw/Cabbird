@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 2,
+  "id": "cabbird.egg-hud",
+  "name": "Wild Egg HUD",
+  "description": "Shows active wild Kibo eggs on the current map, distance and known quality.",
+  "author": "CarolBicsi",
+  "license": "AGPL-3.0-only",
+  "version": "1.0.3",
+  "entry": "plugin.dll",
+  "api": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "games": [
+    "ap"
+  ],
+  "builds": [
+    "ap-*"
+  ],
+  "loadPhase": "game-ready",
+  "services": [
+    {
+      "id": "cabbird.core",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.ui",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.window",
+      "minVersion": 1
+    },
+    { "id": "cabbird.texture", "minVersion": 1, "optional": true },
+    { "id": "cabbird.game-lifecycle", "minVersion": 1, "optional": true },
+    {
+      "id": "cabbird.localization",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.config",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.scheduler",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.player",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.il2cpp",
+      "minVersion": 2
+    }
+  ],
+  "capabilities": [
+    "ui",
+    "ui-window",
+    "ui-texture",
+    "ui-overlay",
+    "ui-overlay-persistent",
+    "configuration",
+    "scheduler",
+    "unity-player-snapshot",
+    "unity-il2cpp"
+  ]
+}

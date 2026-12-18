@@ -1279,6 +1279,20 @@ int CABBIRD_CALL ProxyButtonSelected(
               context->service->user, label, width, height, selected, enabled)
         : 0;
 }
+int CABBIRD_CALL ProxyCombo(void* user, CabbirdStringViewV1 label,
+    const CabbirdStringViewV1* items, std::size_t item_count,
+    std::size_t* selected_index) {
+    const auto* context = UiProxyContext(user);
+    auto callback = AcquireUiCallback(context);
+    if (context != nullptr && context->scope != nullptr && !callback) return 0;
+    return context != nullptr &&
+            HasUiField<decltype(CabbirdUiServiceV1::combo)>(
+                context->service, offsetof(CabbirdUiServiceV1, combo)) &&
+            context->service->combo != nullptr
+        ? context->service->combo(context->service->user, label, items, item_count, selected_index)
+        : 0;
+}
+
 
 void CABBIRD_CALL ProxySetNextItemWidth(void* user, const float width) {
     const auto* context = UiProxyContext(user);
@@ -1445,6 +1459,7 @@ CabbirdUiServiceV1 MakeUiProxy(PluginUiProxyContext* context) noexcept {
     proxy.draw_screen_primitives = ProxyDrawScreenPrimitives;
     proxy.checkbox_square = ProxyCheckboxSquare;
     proxy.button_selected = ProxyButtonSelected;
+    proxy.combo = ProxyCombo;
 
     if (context == nullptr || context->service == nullptr) {
         proxy.struct_size = offsetof(CabbirdUiServiceV1, user) + sizeof(proxy.user);
@@ -1574,6 +1589,11 @@ CabbirdUiServiceV1 MakeUiProxy(PluginUiProxyContext* context) noexcept {
             context->service, offsetof(CabbirdUiServiceV1, button_selected)) ||
         context->service->button_selected == nullptr) {
         advertised_size = (std::min)(advertised_size, offsetof(CabbirdUiServiceV1, button_selected));
+    }
+    if (!HasUiField<decltype(CabbirdUiServiceV1::combo)>(
+            context->service, offsetof(CabbirdUiServiceV1, combo)) ||
+        context->service->combo == nullptr) {
+        advertised_size = (std::min)(advertised_size, offsetof(CabbirdUiServiceV1, combo));
     }
     proxy.struct_size = static_cast<std::uint32_t>(advertised_size);
     return proxy;
